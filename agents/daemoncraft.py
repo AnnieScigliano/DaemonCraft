@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 
@@ -127,7 +128,7 @@ def log_file(cast_name: str, agent_name: str, kind: str) -> Path:
     return get_log_dir(cast_name) / f"{agent_name}_{kind}.log"
 
 
-def read_pid(cast_name: str, agent_name: str, kind: str) -> int | None:
+def read_pid(cast_name: str, agent_name: str, kind: str) -> Optional[int]:
     pf = pid_file(cast_name, agent_name, kind)
     if pf.exists():
         try:
@@ -204,7 +205,7 @@ def ensure_base_profile() -> Path:
 def setup_agent_profile(
     cast_name: str,
     agent: dict,
-    soul_file: Path | None = None,
+    soul_file: Optional[Path] = None,
 ) -> Path:
     """Create or update a Hermes profile for an agent."""
     name = agent["name"]
@@ -342,7 +343,7 @@ def start_bot(
     port: int,
     mc_host: str = DEFAULT_MC_HOST,
     mc_port: int = DEFAULT_MC_PORT,
-    workspace_dir: str | None = None,
+    workspace_dir: Optional[str] = None,
 ) -> int:
     """Start the Mineflayer bot server. Returns PID."""
     lf = log_file(cast_name, agent_name, "bot")
@@ -401,7 +402,7 @@ def start_agent(
     port: int,
     interval: int = 30,
     always_chat: bool = False,
-    max_chat_chars: int | None = None,
+    max_chat_chars: Optional[int] = None,
 ) -> int:
     """Start the Hermes agent using the native persistent loop. Returns PID."""
     profile_name = agent_name.lower().replace(" ", "-")
@@ -420,6 +421,7 @@ def start_agent(
         "MC_USERNAME": agent_name,
         "STANDBY_FILE": standby_file,
         "MC_KNOWN_BOTS": _get_all_known_bots(),
+        "CAST_NAME": cast_name,
         # Enable send_message tool by telling Hermes we're on a messaging platform.
         "HERMES_SESSION_PLATFORM": "telegram",
     }
@@ -428,9 +430,18 @@ def start_agent(
     if max_chat_chars:
         env["MC_MAX_CHAT_CHARS"] = str(max_chat_chars)
 
+    # Check for previous session state to resume instead of starting fresh
+    state_dir = Path.home() / ".local" / "share" / "daemoncraft" / cast_name
+    state_file = state_dir / "agent_session_state.json"
+    if state_file.exists():
+        initial_prompt = "Resume."
+        log(f"Found previous session state for {agent_name} — resuming", cast_name)
+    else:
+        initial_prompt = "Begin."
+
     log(f"Starting persistent agent for {agent_name}...", cast_name)
     proc = subprocess.Popen(
-        [hermes_venv_python, agent_loop_script, "--profile", profile_name, "--prompt", "Begin.", "--interval", str(interval)],
+        [hermes_venv_python, agent_loop_script, "--profile", profile_name, "--prompt", initial_prompt, "--interval", str(interval)],
         env=env,
         stdout=out,
         stderr=subprocess.STDOUT,
@@ -520,7 +531,7 @@ def cmd_status(cast_name: str, cast: dict):
         log("Some agents are not running!", cast_name)
 
 
-def cmd_stop(cast_name: str, cast: dict, target_name: str | None = None):
+def cmd_stop(cast_name: str, cast: dict, target_name: Optional[str] = None):
     agents = cast.get("agents", [])
     if target_name:
         agents = [a for a in agents if a["name"].lower() == target_name.lower()]
@@ -569,7 +580,7 @@ def cmd_restart(cast_name: str, cast: dict, mc_host: str, mc_port: int):
     cmd_start(cast_name, cast, mc_host, mc_port)
 
 
-def cmd_pause(cast_name: str, cast: dict, target_name: str | None = None):
+def cmd_pause(cast_name: str, cast: dict, target_name: Optional[str] = None):
     """Pause autonomous turns for one or all agents (standby mode)."""
     agents = cast.get("agents", [])
     if target_name:
@@ -590,7 +601,7 @@ def cmd_pause(cast_name: str, cast: dict, target_name: str | None = None):
         log(f"{name} paused (standby mode).", cast_name)
 
 
-def cmd_resume(cast_name: str, cast: dict, target_name: str | None = None):
+def cmd_resume(cast_name: str, cast: dict, target_name: Optional[str] = None):
     """Resume autonomous turns for one or all agents."""
     agents = cast.get("agents", [])
     if target_name:

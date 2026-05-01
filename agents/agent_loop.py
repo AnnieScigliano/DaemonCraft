@@ -36,6 +36,166 @@ KNOWN_BOTS = set(
     if u.strip()
 )
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Session persistence
+# ═══════════════════════════════════════════════════════════════════════════════
+
+STATE_DIR = Path(os.getenv("DAEMONCRAFT_STATE_DIR", Path.home() / ".local" / "share" / "daemoncraft"))
+SESSION_STATE_FILE = STATE_DIR / "agent_session_state.json"
+SESSION_MAX_AGE_HOURS = 24  # Consider state stale after 24h
+
+
+def _get_session_state_path() -> Path:
+    """Get the session state file path, incorporating cast name if available."""
+    cast_name = os.getenv("CAST_NAME", "default")
+    return STATE_DIR / cast_name / "agent_session_state.json"
+
+
+def save_session_state(state: dict):
+    """Persist session state to disk."""
+    try:
+        path = _get_session_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state["saved_at"] = int(time.time() * 1000)
+        path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
+    except Exception as e:
+        print(f"[loop] Failed to save session state: {e}", flush=True)
+
+
+def load_session_state() -> dict | None:
+    """Load previous session state if it exists and is not stale."""
+    try:
+        path = _get_session_state_path()
+        if not path.exists():
+            return None
+        state = json.loads(path.read_text())
+        saved_at = state.get("saved_at", 0)
+        age_hours = (time.time() * 1000 - saved_at) / (1000 * 3600)
+        if age_hours > SESSION_MAX_AGE_HOURS:
+            print(f"[loop] Session state is stale ({age_hours:.1f}h old) — starting fresh", flush=True)
+            return None
+        print(f"[loop] Loaded session state from {age_hours:.1f}h ago — resuming", flush=True)
+        return state
+    except Exception as e:
+        print(f"[loop] Failed to load session state: {e}", flush=True)
+        return None
+
+
+def build_resume_prompt(state: dict) -> str:
+    """Build a prompt that brings the agent up to speed on the previous session."""
+    parts = []
+    
+    # Core context
+    last_context = state.get("last_context", "")
+    if last_context:
+        parts.append(f"Previous session context:\n{last_context}")
+    
+    # Adventure/quest state
+    adventure = state.get("adventure_state", {})
+    if adventure:
+        parts.append(f"\nActive adventure: {adventure.get('name', 'Unknown')}")
+        parts.append(f"Phase: {adventure.get('phase', 'unknown')}")
+        parts.append(f"Day: {adventure.get('day', 1)}")
+    
+    # World state (structures, locations)
+    world = state.get("world_state", {})
+    if world:
+        locs = world.get("locations", [])
+        if locs:
+            parts.append(f"\nKnown locations:")
+            for loc in locs:
+                parts.append(f"  - {loc.get('name', 'Unknown')}: {loc.get('coords', '?')}")
+    
+    # Plan state
+    plan = state.get("plan_state", {})
+    if plan and plan.get("goal"):
+        parts.append(f"\nPrevious goal: {plan.get('goal')}")
+        tasks = plan.get("tasks", [])
+        if tasks:
+            pending = [t for t in tasks if t.get("status") != "done"]
+            if pending:
+                parts.append(f"Pending tasks ({len(pending)}):")
+                for t in pending[:3]:
+                    parts.append(f"  - {t.get('description', '')}")
+    
+    # Recent chat memory
+    recent_chat = state.get("recent_chat", [])
+    if recent_chat:
+        parts.append(f"\nRecent conversation:")
+        for msg in recent_chat[-5:]:
+            parts.append(f"  {msg.get('from', 'Player')}: {msg.get('message', '')}")
+    
+    parts.append("\n---")
+    parts.append("The server restarted. Reconnect, assess your surroundings, and continue your mission. "
+                 "If the player is nearby, greet them briefly and confirm what you were working on. "
+                 "If you were building something, check its state and continue.")
+    
+    return "\n".join(parts)
+
+
+def extract_state_from_response(response: str, tool_calls: list) -> dict:
+    """Extract structured state updates from agent response and tool calls.
+    
+    Returns partial state dict that can be merged into session_state.
+    """
+    state_updates = {}
+    
+    # Look for adventure/quest mentions in response
+    if response:
+        # Simple heuristics to detect adventure state
+        lower = response.lower()
+        if any(w in lower for w in ["aventura", "adventure", "quest", "misión", "mission"]):
+            # Try to extract adventure name
+            import re
+            # Match patterns like "aventura 'X'", "adventure: X", etc.
+            matches = re.findall(r'(?:aventura|adventure|quest)[\s:]*["\']?([^"\'\n.]+)', response, re.I)
+            if matches:
+                state_updates["adventure_state"] = {"name": matches[0].strip()}
+        
+        # Detect locations/coordinates
+        coord_pattern = r'\(?\s*(-?\d+)\s*,?\s*(-?\d+)\s*,?\s*(-?\d+)\s*\)?'
+        coords = re.findall(coord_pattern, response)
+        if coords:
+            locations = []
+            for c in coords[:5]:  # Max 5 locations
+                locations.append({
+                    "name": "mentioned location",
+                    "coords": f"{c[0]}, {c[1]}, {c[2]}"
+                })
+            if locations:
+                state_updates.setdefault("world_state", {})["locations"] = locations
+    
+    # Extract from tool calls
+    for tc in tool_calls:
+        name = tc.get("name", "")
+        args_str = tc.get("args", "")
+        try:
+            args = json.loads(args_str) if isinstance(args_str, str) else args_str
+        except:
+            args = {}
+        
+        if name == "mc_plan":
+            action = args.get("action", "")
+            if action == "set_goal":
+                state_updates["plan_state"] = {
+                    "goal": args.get("goal", ""),
+                    "tasks": args.get("tasks", []),
+                }
+            elif action == "clear_goal":
+                state_updates["plan_state"] = {}
+        
+        elif name in ("mc_build", "mc_place"):
+            # Track building locations
+            x, y, z = args.get("x"), args.get("y"), args.get("z")
+            if x is not None and z is not None:
+                locs = state_updates.setdefault("world_state", {}).setdefault("locations", [])
+                locs.append({
+                    "name": args.get("structure", "build"),
+                    "coords": f"{x}, {y or '?'}, {z}"
+                })
+    
+    return state_updates
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Module-level helpers (safe to call from threads)
@@ -228,6 +388,12 @@ def load_profile_config(profile_name: str) -> dict:
     if config_path.exists():
         import yaml
         config = yaml.safe_load(config_path.read_text()) or {}
+
+    # Load .env into os.environ so API keys are available
+    env_path = profile_dir / ".env"
+    if env_path.exists():
+        from dotenv import load_dotenv
+        load_dotenv(dotenv_path=str(env_path), override=True)
 
     return config, profile_dir
 
@@ -900,14 +1066,88 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
 
     global next_turn_time
 
+def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
+    """Run an AIAgent in a persistent event-driven loop."""
+    config, profile_dir = load_profile_config(profile_name)
+
+    model_cfg = config.get("model", {})
+    if isinstance(model_cfg, dict):
+        model = model_cfg.get("default", "")
+    else:
+        model = str(model_cfg)
+
+    provider = None
+    base_url = None
+    providers = config.get("providers", {})
+    if providers and isinstance(providers, dict):
+        first_key = next(iter(providers))
+        pcfg = providers[first_key]
+        if isinstance(pcfg, dict):
+            provider = pcfg.get("provider") or first_key
+            base_url = pcfg.get("base_url")
+
+    toolsets = config.get("toolsets", [])
+    if not toolsets:
+        toolsets = config.get("platform_toolsets", {}).get("cli", [])
+
+    system_prompt = build_system_prompt(profile_dir)
+    mc_api_url = os.getenv("MC_API_URL", "")
+
+    print(f"[loop] Starting persistent agent: {profile_name}")
+    print(f"[loop] Model: {model}")
+    print(f"[loop] Provider: {provider}")
+    print(f"[loop] Base URL: {base_url}")
+    print(f"[loop] Toolsets: {toolsets}")
+    print(f"[loop] MC_API_URL: {mc_api_url}")
+    print(f"[loop] Interval: {interval}s")
+
+    agent = AIAgent(
+        model=model,
+        provider=provider,
+        base_url=base_url,
+        enabled_toolsets=toolsets,
+        ephemeral_system_prompt=system_prompt,
+        platform="cli",
+        quiet_mode=True,
+        skip_context_files=True,
+        skip_memory=False,
+        reasoning_config={"enabled": False},
+        max_iterations=8,
+    )
+
+    global current_agent
+    current_agent = agent
+
+    global next_turn_time
+
     conversation_history = []
     turn_count = 0
     _cancel_wired = False
+
+    # ── Load previous session state ──
+    prev_state = load_session_state()
+    resumed_from_state = False
+    if prev_state:
+        resumed_from_state = True
+        # Restore conversation history if available and recent
+        prev_history = prev_state.get("conversation_history", [])
+        if prev_history and len(prev_history) <= 20:
+            conversation_history = prev_history
+            print(f"[loop] Restored {len(conversation_history)} messages from previous session", flush=True)
 
     start_ws_listener()
     start_countdown(interval)
     start_quest_engine()
     start_daemon_guardian()
+
+    # Session state accumulator
+    session_state = {
+        "adventure_state": prev_state.get("adventure_state", {}) if prev_state else {},
+        "world_state": prev_state.get("world_state", {}) if prev_state else {},
+        "plan_state": prev_state.get("plan_state", {}) if prev_state else {},
+        "recent_chat": prev_state.get("recent_chat", []) if prev_state else [],
+        "last_context": prev_state.get("last_context", "") if prev_state else "",
+    }
 
     try:
         while True:
@@ -959,8 +1199,14 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
                     f"FIRST call mc_plan(action='clear_goal') to wipe the old plan, "
                     f"THEN create a new plan with mc_plan(action='set_goal', ...)."
                 )
+                # Accumulate chat messages for session state
+                session_state["recent_chat"].extend(msgs)
+                session_state["recent_chat"] = session_state["recent_chat"][-20:]  # Keep last 20
             elif turn_count == 1:
-                prompt = initial_prompt
+                if resumed_from_state:
+                    prompt = build_resume_prompt(prev_state)
+                else:
+                    prompt = initial_prompt
             else:
                 prompt = (
                     "Continue your current activity. Check your status, surroundings, "
@@ -1029,6 +1275,29 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
 
                 if response and not is_budget_error:
                     print(f"[loop] Response: {response[:200]}", flush=True)
+                    
+                    # ── Save session state ──
+                    try:
+                        state_updates = extract_state_from_response(response, turn_log["tool_calls"])
+                        # Merge updates into session_state
+                        for key, val in state_updates.items():
+                            if isinstance(val, dict) and isinstance(session_state.get(key), dict):
+                                session_state[key].update(val)
+                            else:
+                                session_state[key] = val
+                        
+                        # Update plan state from current plan
+                        current_plan = fetch_plan()
+                        if current_plan and current_plan.get("goal"):
+                            session_state["plan_state"] = current_plan
+                        
+                        # Update context
+                        session_state["last_context"] = response[:2000]  # Keep last 2000 chars
+                        session_state["conversation_history"] = conversation_history
+                        
+                        save_session_state(session_state)
+                    except Exception as e:
+                        print(f"[loop] Failed to save session state: {e}", flush=True)
 
             except Exception as e:
                 turn_log["error"] = str(e)
