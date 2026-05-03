@@ -128,12 +128,19 @@ function saveLocations(locs) {
 const PLAN_FILE = path.join(DATA_DIR, `plan-${(process.env.MC_USERNAME || 'HermesBot').toLowerCase()}.json`);
 
 function loadPlan() {
-  try { return JSON.parse(fs.readFileSync(PLAN_FILE, 'utf8')); }
+  try {
+    const plan = JSON.parse(fs.readFileSync(PLAN_FILE, 'utf8'));
+    // Migrate legacy plans without epoch
+    if (typeof plan.epoch !== 'number') plan.epoch = 0;
+    return plan;
+  }
   catch { return null; }
 }
 function savePlan(plan) {
   const dir = path.dirname(PLAN_FILE);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  plan.epoch = (plan.epoch || 0) + 1;
+  plan.updated_at = new Date().toISOString();
   fs.writeFileSync(PLAN_FILE, JSON.stringify(plan, null, 2));
 }
 
@@ -322,6 +329,7 @@ async function handleChat(username, message) {
 
   if (forMe) {
     // Message is for us — add to chatLog (visible in mc read_chat / mc status)
+    const playerEntry = bot?.players?.[username];
     chatLog.push({
       time: Date.now(),
       from: username,
@@ -329,6 +337,8 @@ async function handleChat(username, message) {
       private: !routing.isBroadcast,
       channel: routing.channel,
       targets: routing.targets.length > 0 ? routing.targets : undefined,
+      world: bot?.game?.dimension || 'unknown',
+      uuid: playerEntry?.uuid || null,
     });
     if (chatLog.length > MAX_LOG) chatLog.shift();
     broadcastDashboard('chat', chatLog.slice(-30));
@@ -476,7 +486,8 @@ async function createBotImpl() {
       bot.on('whisper', (username, message) => {
         if (username === bot.username) return;
         // Whispers are always for us — add directly to chatLog + commandQueue
-        chatLog.push({ time: Date.now(), from: username, message, whisper: true });
+        const playerEntry = bot?.players?.[username];
+        chatLog.push({ time: Date.now(), from: username, message, whisper: true, world: bot?.game?.dimension || 'unknown', uuid: playerEntry?.uuid || null });
         if (chatLog.length > MAX_LOG) chatLog.shift();
         log(`[Whisper] <${username}> ${message}`);
         commandQueue.push({
@@ -515,6 +526,27 @@ async function createBotImpl() {
           else if (speed > 0.05) addSoundEvent('walking', e.position, FAIR_PLAY.SOUND_WALK_RADIUS);
         });
       }, 2000);
+
+      // Teleport detection — cancel navigation when forcibly moved by server
+      let lastPos = null;
+      bot.on('move', () => {
+        if (!bot || !bot.entity || !bot.entity.position) return;
+        const pos = bot.entity.position;
+        if (!lastPos) { lastPos = pos.clone(); return; }
+        const dist = pos.distanceTo(lastPos);
+        if (dist > 5) {
+          // Likely teleported — cancel pathfinder and current task
+          try { bot.pathfinder.setGoal(null); } catch {}
+          try { bot.stopDigging(); } catch {}
+          if (currentTask && currentTask.status === 'running') {
+            currentTask.status = 'cancelled';
+            currentTask.error = `Teleported ${dist.toFixed(1)} blocks by server — navigation cancelled`;
+            broadcastDashboard('task', currentTask);
+          }
+          log(`Teleport detected: moved ${dist.toFixed(1)} blocks — cancelled navigation`);
+        }
+        lastPos = pos.clone();
+      });
 
       // Death tracking
       bot.on('death', () => {
@@ -677,7 +709,7 @@ function ensureBot() {
 // Chat Chunking & Delivery
 // ═══════════════════════════════════════════════════════════════════
 
-function chunkForMc(text, maxChars = MC_FRAGMENT_MAX_CHARS, maxFragments = MC_MAX_FRAGMENTS) {
+function chunkForMc(text, maxChars = MC_FRAGMENT_MAX_CHARS, maxFragments = MC_MAX_FRAGMENTS, byteLimit = MC_PROTOCOL_BYTE_LIMIT) {
   text = text.replace(/\s+/g, ' ').trim();
   if (!text) return { fragments: [], truncated: false };
 
@@ -717,7 +749,7 @@ function chunkForMc(text, maxChars = MC_FRAGMENT_MAX_CHARS, maxFragments = MC_MA
     }
   }
 
-  return { fragments: fragments.map(byteCap), truncated };
+  return { fragments: fragments.map(f => byteCap(f, byteLimit)), truncated };
 }
 
 function wordSplit(s, maxChars) {
@@ -737,15 +769,16 @@ function wordSplit(s, maxChars) {
   return out;
 }
 
-function byteCap(s) {
-  if (Buffer.byteLength(s, 'utf8') <= MC_PROTOCOL_BYTE_LIMIT) return s;
+function byteCap(s, limit = MC_PROTOCOL_BYTE_LIMIT) {
+  if (Buffer.byteLength(s, 'utf8') <= limit) return s;
   let cut = s;
-  while (Buffer.byteLength(cut, 'utf8') > MC_PROTOCOL_BYTE_LIMIT) cut = cut.slice(0, -1);
+  while (Buffer.byteLength(cut, 'utf8') > limit) cut = cut.slice(0, -1);
   return cut;
 }
 
-async function sendToMcChat(text, { source = "auto" } = {}) {
-  const { fragments, truncated } = chunkForMc(text);
+async function sendToMcChat(text, { source = "auto", target = null } = {}) {
+  const overhead = target ? Buffer.byteLength(`/tell ${target} `, 'utf8') : 0;
+  const { fragments, truncated } = chunkForMc(text, MC_FRAGMENT_MAX_CHARS, MC_MAX_FRAGMENTS, MC_PROTOCOL_BYTE_LIMIT - overhead);
   if (fragments.length === 0) {
     return { ok: true, fragments_sent: 0, fragments_dropped: 0, reason: "empty" };
   }
@@ -761,9 +794,10 @@ async function sendToMcChat(text, { source = "auto" } = {}) {
       dropped++;
       continue;
     }
+    const b = ensureBot();
     try {
-      const b = ensureBot();
-      b.chat(frag);
+      const payload = target ? `/tell ${target} ${frag}` : frag;
+      b.chat(payload);
     } catch (e) {
       log(`[chat] b.chat() threw: ${e.message}`);
       dropped++;
@@ -771,7 +805,19 @@ async function sendToMcChat(text, { source = "auto" } = {}) {
     }
     recentFragments.push(now);
     sent++;
-    chatLog.push({ time: Date.now(), from: config.mc.username, message: frag, self: true });
+    const entry = {
+      time: Date.now(),
+      from: config.mc.username,
+      message: frag,
+      self: true,
+      world: b?.game?.dimension || 'unknown',
+      uuid: b?.player?.uuid || b?.uuid || null,
+    };
+    if (target) {
+      entry.to = target;
+      entry.whisper = true;
+    }
+    chatLog.push(entry);
     if (chatLog.length > MAX_LOG) chatLog.shift();
     broadcastDashboard('chat', chatLog.slice(-30));
     if (sent < fragments.length) await sleep(MC_FRAGMENT_DELAY_MS);
@@ -2504,15 +2550,15 @@ async collect({ block, count = 1 }) {
 
   async chat_to({ player, message }) {
     const b = ensureBot();
-    // Alias for whisper — use native /msg for true server-side private message
-    b.chat(`/msg ${player} ${message}`);
+    // Alias for whisper — use native /tell for true server-side private message
+    b.chat(`/tell ${player} ${message}`);
     rememberSocialEvent({ actor: getMyName(), target: player, kind: 'sent', channel: 'whisper', message });
     return { result: `[→${player}]: ${message}` };
   },
 
   async whisper({ player, message }) {
     const b = ensureBot();
-    b.chat(`/msg ${player} ${message}`);
+    b.chat(`/tell ${player} ${message}`);
     rememberSocialEvent({ actor: getMyName(), target: player, kind: 'sent', channel: 'whisper', message });
     return { result: `[→${player}]: ${message}` };
   },
@@ -2972,9 +3018,9 @@ async collect({ block, count = 1 }) {
     const b = ensureBot();
     if (!teamConfig.team) throw new Error('Not assigned to a team. Use /action/set_team first.');
     
-    // Send to all teammates via /msg
+    // Send to all teammates via /tell
     for (const mate of teamConfig.teammates) {
-      b.chat(`/msg ${mate} [${teamConfig.team.toUpperCase()}] ${message}`);
+      b.chat(`/tell ${mate} [${teamConfig.team.toUpperCase()}] ${message}`);
       await sleep(100); // avoid spam throttle
     }
     teamConfig.teamChat.push({ time: Date.now(), from: config.mc.username, message });
@@ -3016,7 +3062,7 @@ async collect({ block, count = 1 }) {
     // Announce to team
     const msg = message || `Rally at ${teamConfig.rallyPoint.x},${teamConfig.rallyPoint.y},${teamConfig.rallyPoint.z}!`;
     for (const mate of teamConfig.teammates) {
-      b.chat(`/msg ${mate} [RALLY] ${msg}`);
+      b.chat(`/tell ${mate} [RALLY] ${msg}`);
       await sleep(100);
     }
     return { result: `Rally point set and announced to team: ${msg}` };
@@ -3028,7 +3074,7 @@ async collect({ block, count = 1 }) {
     const pos = posObj();
     const fullMsg = `[INTEL] ${message} (at ${pos.x},${pos.y},${pos.z})`;
     for (const mate of teamConfig.teammates) {
-      b.chat(`/msg ${mate} ${fullMsg}`);
+      b.chat(`/tell ${mate} ${fullMsg}`);
       await sleep(100);
     }
     return { result: `Report sent to team: ${fullMsg}` };
@@ -3093,22 +3139,29 @@ async collect({ block, count = 1 }) {
   // Planning — Persistent goal & task state
   // ═══════════════════════════════════════════════════════════════════
 
-  async plan({ action, goal, tasks, task_id, status, result, attempt }) {
-    const plan = loadPlan() || { goal: '', tasks: [], created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+  async plan({ action, goal, tasks, task_id, status, result, attempt, expected_epoch }) {
+    const plan = loadPlan() || { goal: '', tasks: [], epoch: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+
+    // Helper to validate epoch for mutating actions
+    const validateEpoch = () => {
+      if (expected_epoch !== undefined && expected_epoch !== plan.epoch) {
+        throw new Error(`STALE_PLAN: expected epoch ${expected_epoch} but current is ${plan.epoch}. Refetch and retry.`);
+      }
+    };
 
     if (action === 'set_goal') {
       if (!goal) throw new Error('goal is required for set_goal');
+      validateEpoch();
       plan.goal = goal;
       plan.tasks = tasks || [];
       plan.created_at = new Date().toISOString();
-      plan.updated_at = new Date().toISOString();
       savePlan(plan);
       broadcastDashboard('plan', plan);
-      return { result: `Goal set: ${goal} (${plan.tasks.length} tasks)` };
+      return { result: `Goal set: ${goal} (${plan.tasks.length} tasks)`, epoch: plan.epoch };
     }
 
     if (action === 'get_plan') {
-      if (!plan.goal) return { result: 'No active goal. Use set_goal first.' };
+      if (!plan.goal) return { result: 'No active goal. Use set_goal first.', epoch: plan.epoch };
       const done = plan.tasks.filter(t => t.status === 'done').length;
       const total = plan.tasks.length;
       const active = plan.tasks.find(t => t.status === 'in_progress');
@@ -3122,47 +3175,48 @@ async collect({ block, count = 1 }) {
           return `  [${sym}] ${i + 1}. ${t.description}${att}`;
         }),
       ];
-      return { result: lines.join('\n'), plan };
+      return { result: lines.join('\n'), plan, epoch: plan.epoch };
     }
 
     if (action === 'update_task') {
       if (task_id == null) throw new Error('task_id is required for update_task');
+      validateEpoch();
       const idx = parseInt(task_id);
       if (idx < 0 || idx >= plan.tasks.length) throw new Error(`Invalid task_id ${idx}`);
       if (status) plan.tasks[idx].status = status;
       if (result !== undefined) plan.tasks[idx].result = result;
       if (attempt !== undefined) plan.tasks[idx].attempts = (plan.tasks[idx].attempts || 0) + 1;
-      plan.updated_at = new Date().toISOString();
       savePlan(plan);
       broadcastDashboard('plan', plan);
-      return { result: `Updated task ${idx + 1}: ${plan.tasks[idx].description} → ${status || 'updated'}` };
+      return { result: `Updated task ${idx + 1}: ${plan.tasks[idx].description} → ${status || 'updated'}`, epoch: plan.epoch };
     }
 
     if (action === 'add_task') {
       if (!goal) throw new Error('goal (task description) is required for add_task');
+      validateEpoch();
       plan.tasks.push({ description: goal, status: status || 'pending', attempts: 0 });
-      plan.updated_at = new Date().toISOString();
       savePlan(plan);
       broadcastDashboard('plan', plan);
-      return { result: `Added task: ${goal}` };
+      return { result: `Added task: ${goal}`, epoch: plan.epoch };
     }
 
     if (action === 'remove_task') {
       if (task_id == null) throw new Error('task_id is required for remove_task');
+      validateEpoch();
       const idx = parseInt(task_id);
       if (idx < 0 || idx >= plan.tasks.length) throw new Error(`Invalid task_id ${idx}`);
       const removed = plan.tasks.splice(idx, 1)[0];
-      plan.updated_at = new Date().toISOString();
       savePlan(plan);
       broadcastDashboard('plan', plan);
-      return { result: `Removed task: ${removed.description}` };
+      return { result: `Removed task: ${removed.description}`, epoch: plan.epoch };
     }
 
     if (action === 'clear_goal') {
-      const emptyPlan = { goal: '', tasks: [], created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      validateEpoch();
+      const emptyPlan = { goal: '', tasks: [], epoch: plan.epoch + 1, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
       savePlan(emptyPlan);
       broadcastDashboard('plan', emptyPlan);
-      return { result: 'Goal cleared.' };
+      return { result: 'Goal cleared.', epoch: emptyPlan.epoch };
     }
 
     throw new Error(`Unknown plan action: ${action}`);
@@ -3231,6 +3285,11 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 200, { ok: true, data: getFullState() });
       }
 
+      // Aliases for /bot/* consistency
+      if (path === '/bot/status') {
+        return respond(res, 200, { ok: true, data: getFullState() });
+      }
+
       if (path === '/bot/effects') {
         const b = ensureBot();
         const effects = {};
@@ -3260,7 +3319,16 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 200, { ok: true, data: getInventory() });
       }
 
+      if (path === '/bot/inventory') {
+        return respond(res, 200, { ok: true, data: getInventory() });
+      }
+
       if (path === '/nearby') {
+        const radius = parseInt(url.searchParams.get('radius') || '32');
+        return respond(res, 200, { ok: true, data: getNearby(radius) });
+      }
+
+      if (path === '/bot/nearby') {
         const radius = parseInt(url.searchParams.get('radius') || '32');
         return respond(res, 200, { ok: true, data: getNearby(radius) });
       }
@@ -3460,6 +3528,32 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 200, { ok: true, data: MC_REGISTRY });
       }
 
+      // Serve TTS audio files generated by the gateway adapter
+      const ttsMatch = path.match(/^\/tts\/audio\/(.+)$/);
+      if (ttsMatch) {
+        const filename = ttsMatch[1].replace(/[^a-zA-Z0-9._-]/g, '');
+        if (!filename) return respond(res, 400, { ok: false, error: 'Invalid filename' });
+        const ttsDir = '/tmp/daemoncraft-tts';
+        const filePath = `${ttsDir}/${filename}`;
+        // Belt-and-suspenders: ensure the resolved path stays inside ttsDir
+        if (!filePath.startsWith(ttsDir + '/')) {
+          return respond(res, 400, { ok: false, error: 'Invalid filename' });
+        }
+        try {
+          if (!fs.existsSync(filePath)) {
+            return respond(res, 404, { ok: false, error: 'Audio file not found' });
+          }
+          const ext = filePath.slice(filePath.lastIndexOf('.')).toLowerCase();
+          const mime = ext === '.mp3' ? 'audio/mpeg' : ext === '.ogg' ? 'audio/ogg' : ext === '.opus' ? 'audio/opus' : 'audio/mpeg';
+          res.writeHead(200, { 'Content-Type': mime, 'Access-Control-Allow-Origin': '*' });
+          const stream = fs.createReadStream(filePath);
+          stream.pipe(res);
+          return;
+        } catch (err) {
+          return respond(res, 500, { ok: false, error: 'Failed to serve audio: ' + err.message });
+        }
+      }
+
       const blueprintMatch = path.match(/^\/blueprints\/(.+)$/);
       if (blueprintMatch) {
         const name = blueprintMatch[1].replace(/[^a-zA-Z0-9_-]/g, '');
@@ -3490,6 +3584,38 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 200, { ok: true, result: 'Task cancelled.', state: briefState() });
       }
 
+      // Interrupt agent loop LLM turn (not just physical actions)
+      if (path === '/agent/interrupt') {
+        const b = ensureBot();
+        b.pathfinder.setGoal(null);
+        try { b.stopDigging(); } catch {}
+        if (currentTask && currentTask.status === 'running') {
+          currentTask.status = 'cancelled';
+        }
+        // Broadcast to all WebSocket clients so agent_loop can abort its LLM turn
+        broadcastDashboard('interrupt', { reason: body?.reason || 'gateway_request', time: Date.now() });
+        return respond(res, 200, { ok: true, result: 'Agent interrupted.', state: briefState() });
+      }
+
+      // Direct plan mutation — POST /plan/update
+      // Allows gateway (or any authorized client) to mutate the plan with epoch validation.
+      if (path === '/plan/update') {
+        const { action, goal, tasks, task_id, status, result, attempt, expected_epoch } = body || {};
+        if (!action) {
+          return respond(res, 400, { ok: false, error: "Missing 'action' field" });
+        }
+        try {
+          const result = await ACTIONS.plan({ action, goal, tasks, task_id, status, result, attempt, expected_epoch });
+          return respond(res, 200, { ok: true, ...result });
+        } catch (err) {
+          if (err.message?.startsWith('STALE_PLAN')) {
+            const current = loadPlan();
+            return respond(res, 409, { ok: false, error: err.message, epoch: current?.epoch ?? 0 });
+          }
+          return respond(res, 400, { ok: false, error: err.message });
+        }
+      }
+
       // Agent turn log — POST /agent/log
       if (path === '/agent/log') {
         const turn = body || {};
@@ -3518,12 +3644,42 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 200, { ok: true });
       }
 
+      // Heartbeat context — POST /heartbeat/context
+      // Receives world-state/perception snapshot from agent_loop and broadcasts
+      // it as a WebSocket heartbeat_context event to all connected clients
+      // (gateway adapter + dashboard).
+      if (path === '/heartbeat/context') {
+        const ctx = body || {};
+        const payload = {
+          timestamp: Date.now(),
+          bot_username: config.mc.username,
+          status: ctx.status || null,
+          nearby: ctx.nearby || null,
+          inventory: ctx.inventory || null,
+          plan: ctx.plan || null,
+          events: ctx.events || [],
+        };
+        broadcastDashboard('heartbeat_context', payload);
+        return respond(res, 200, { ok: true });
+      }
+
       // QuestEngine notification — POST /quest/notify
       // Broadcasts a quest_event to all WebSocket clients (agent loop + dashboard).
       if (path === '/quest/notify') {
         const { message, event_type, from_phase, to_phase } = body || {};
         broadcastDashboard('quest_event', { message, event_type, from_phase, to_phase });
         return respond(res, 200, { ok: true });
+      }
+
+      // TTS play request — POST /tts/play
+      // Relays audio playback request to all dashboard WebSocket clients.
+      if (path === '/tts/play') {
+        const { audio_url, chat_id } = body || {};
+        if (!audio_url || typeof audio_url !== 'string') {
+          return respond(res, 400, { ok: false, error: "missing or invalid 'audio_url'" });
+        }
+        broadcastDashboard('tts_play', { audio_url, chat_id: chat_id || null });
+        return respond(res, 200, { ok: true, result: 'TTS relayed to dashboards.' });
       }
 
       // Execute a command as the bot and return the server response
@@ -3569,9 +3725,11 @@ const httpServer = http.createServer(async (req, res) => {
 
       // Send chat message from agent to Minecraft — POST /chat/send
       // Optional body.as: "Server" | player_name — sends as that identity instead of the bot.
+      // Optional body.target: "broadcast" | player_name — destination. Non-broadcast targets are always whispered.
       if (path === '/chat/send') {
         const message = body?.message;
         const sender = body?.as;
+        const target = body?.target;
         if (!message || typeof message !== 'string') {
           return respond(res, 400, { ok: false, error: "missing or invalid 'message'" });
         }
@@ -3593,12 +3751,27 @@ const httpServer = http.createServer(async (req, res) => {
             b.chat(tellrawCmd);
             chatFrom = sender;
           }
-          chatLog.push({ time: Date.now(), from: chatFrom, message, self: chatFrom.toLowerCase() === botName.toLowerCase() });
+          chatLog.push({
+            time: Date.now(),
+            from: chatFrom,
+            message,
+            self: chatFrom.toLowerCase() === botName.toLowerCase(),
+            world: b?.game?.dimension || 'unknown',
+            uuid: b?.player?.uuid || b?.uuid || null,
+          });
           if (chatLog.length > MAX_LOG) chatLog.shift();
           broadcastDashboard('chat', chatLog.slice(-30));
           return respond(res, 200, { ok: true, result: 'Message sent.', from: chatFrom });
         }
 
+        // Gateway-routed messaging: directed whisper or broadcast
+        if (target && typeof target === 'string' && target.toLowerCase() !== 'broadcast') {
+          // Directed messages are always delivered as whispers
+          const result = await sendToMcChat(message, { source: "http", target });
+          return respond(res, 200, { ...result, target });
+        }
+
+        // Default: broadcast / public chat
         const result = await sendToMcChat(message, { source: "http" });
         return respond(res, 200, result);
       }

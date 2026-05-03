@@ -1,17 +1,24 @@
+version: "3.8"
+
 services:
   minecraft:
     image: itzg/minecraft-server:latest
     container_name: daemoncraft-minecraft
     restart: unless-stopped
     environment:
+      # --- Core Server Settings ---
       EULA: "true"
       TYPE: "PURPUR"
       VERSION: "1.21.11"
       SERVER_NAME: "DaemonCraft-Dev"
       MOTD: "\\u00A72DaemonCraft\\u00A7r Development Server"
+
+      # --- Memory (macOS-optimized) ---
       MEMORY: "5G"
       INIT_MEMORY: "3G"
       MAX_MEMORY: "5G"
+
+      # --- Gameplay / Dev Settings ---
       ONLINE_MODE: "false"
       DIFFICULTY: "peaceful"
       CREATE_CONSOLE_IN_PIPE: "true"
@@ -22,10 +29,28 @@ services:
       VIEW_DISTANCE: "6"
       SIMULATION_DISTANCE: "6"
       GAME_MODE: "survival"
+
+      # --- Modpack (CurseForge Auto-Install) ---
+      # Requires a CurseForge API key. See docs/server-setup.md for details.
+      # Uncomment the lines below and set CF_API_KEY in .env to enable:
+      # MODPACK_PLATFORM: "CURSEFORGE"
+      # CF_PAGE_URL: "https://www.curseforge.com/minecraft/modpacks/phi-craft/files/7654543"
+      # CF_API_KEY: ${CF_API_KEY:-}
+
+      # --- Manual Fallback ---
+      # 1. Download the Phi-Craft modpack .zip manually.
+      # 2. Place it in ./server/modpacks/phi-craft.zip
+      # 3. Uncomment the lines below:
+      # MODPACK: "/modpacks/phi-craft.zip"
+      # MODPACK_PLATFORM: ""
+
+      # --- Logging ---
       TZ: "UTC"
     volumes:
       - ./server/data:/data
+      # Mount Denizen scripts from repo (read-only)
       - ./server/plugins/denizen:/data/plugins/Denizen/scripts:ro
+      # Mount for manual modpack fallback zip (read-only)
       - ./server/modpacks:/modpacks:ro
     ports:
       - "25565:25565"
@@ -41,6 +66,9 @@ services:
       interval: 5s
       retries: 20
 
+  # ---------------------------------------------------------------------------
+  # LAN Discovery Broadcaster — makes dedicated server visible in LAN list
+  # ---------------------------------------------------------------------------
   lan-broadcast:
     image: python:3-alpine
     container_name: daemoncraft-lan-broadcast
@@ -54,6 +82,9 @@ services:
     networks:
       - daemoncraft
 
+  # ---------------------------------------------------------------------------
+  # Agent Bridge — Python Control Plane
+  # ---------------------------------------------------------------------------
   bridge:
     build:
       context: ./agent-bridge
@@ -76,6 +107,9 @@ services:
     depends_on:
       - minecraft
 
+  # ---------------------------------------------------------------------------
+  # Redis — Message Bus for Future Swarm
+  # ---------------------------------------------------------------------------
   redis:
     image: redis:7-alpine
     container_name: daemoncraft-redis
@@ -88,6 +122,9 @@ services:
     ports:
       - "6379:6379"
 
+# ---------------------------------------------------------------------------
+# Networks and Volumes
+# ---------------------------------------------------------------------------
 networks:
   daemoncraft:
     driver: bridge
