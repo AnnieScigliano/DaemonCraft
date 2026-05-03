@@ -273,7 +273,7 @@ def setup_agent_profile(
             model_lower = model.lower()
             if "minimax" in model_lower:
                 provider = "minimax"
-                base_url = base_url or "https://api.minimax.io/anthropic"
+                base_url = base_url or "https://api.minimax.io/v1"
             elif "kimi" in model_lower:
                 provider = "kimi-coding"
             elif "glm" in model_lower:
@@ -415,6 +415,25 @@ def start_agent(
 
     standby_file = str(get_pid_dir(cast_name) / f"{agent_name}_standby")
 
+    # Ensure MiniMax API key is available — read from profile .env if not in shell env
+    minimax_key = os.environ.get("MINIMAX_API_KEY", "")
+    if not minimax_key:
+        # Try global hermes .env
+        hermes_env = Path.home() / ".hermes" / ".env"
+        if hermes_env.exists():
+            for line in hermes_env.read_text().splitlines():
+                if line.startswith("MINIMAX_API_KEY="):
+                    minimax_key = line.split("=", 1)[1].strip()
+                    break
+    if not minimax_key:
+        # Try profile .env
+        profile_env = Path.home() / ".hermes" / "profiles" / profile_name / ".env"
+        if profile_env.exists():
+            for line in profile_env.read_text().splitlines():
+                if line.startswith("MINIMAX_API_KEY="):
+                    minimax_key = line.split("=", 1)[1].strip()
+                    break
+
     env = {
         **os.environ,
         "MC_API_URL": f"http://localhost:{port}",
@@ -422,8 +441,9 @@ def start_agent(
         "STANDBY_FILE": standby_file,
         "MC_KNOWN_BOTS": _get_all_known_bots(),
         "CAST_NAME": cast_name,
-        # Enable send_message tool by telling Hermes we're on a messaging platform.
         "HERMES_SESSION_PLATFORM": "telegram",
+        "MINIMAX_API_KEY": minimax_key,
+        "OPENAI_API_KEY": minimax_key,  # Fallback para el SDK de OpenAI
     }
     if always_chat:
         env["MC_ALWAYS_CHAT"] = "1"

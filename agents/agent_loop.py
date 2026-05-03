@@ -12,6 +12,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -380,7 +381,7 @@ def load_profile_config(profile_name: str) -> dict:
                         break
                 if comment_idx is not None:
                     value = value[:comment_idx].rstrip()
-                if key and key not in os.environ:
+                if key and (key not in os.environ or not os.environ[key]):
                     os.environ[key] = value
                     print(f"[loop] Loaded env: {key}")
 
@@ -1030,13 +1031,6 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
     print(f"[loop] MC_API_URL: {mc_api_url}")
     print(f"[loop] Interval: {interval}s")
 
-    # Force Anthropic Messages API for MiniMax anthropic endpoints
-    # so prompt caching and native Anthropic features work.
-    api_mode = None
-    if provider == "minimax" and base_url and base_url.rstrip("/").endswith("/anthropic"):
-        api_mode = "anthropic_messages"
-        print("[loop] Forcing api_mode=anthropic_messages for MiniMax")
-
     # Pass API key explicitly so the agent doesn't rely on internal credential
     # discovery that may fail for MiniMax (and other non-OpenRouter providers).
     api_key = None
@@ -1049,7 +1043,7 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
         model=model,
         provider=provider,
         base_url=base_url,
-        api_mode=api_mode,
+        api_mode="openai",
         api_key=api_key,
         enabled_toolsets=toolsets,
         ephemeral_system_prompt=system_prompt,
@@ -1059,60 +1053,6 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
         skip_memory=False,
         reasoning_config={"enabled": False},
         max_iterations=80,
-    )
-
-    global current_agent
-    current_agent = agent
-
-    global next_turn_time
-
-def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
-    """Run an AIAgent in a persistent event-driven loop."""
-    config, profile_dir = load_profile_config(profile_name)
-
-    model_cfg = config.get("model", {})
-    if isinstance(model_cfg, dict):
-        model = model_cfg.get("default", "")
-    else:
-        model = str(model_cfg)
-
-    provider = None
-    base_url = None
-    providers = config.get("providers", {})
-    if providers and isinstance(providers, dict):
-        first_key = next(iter(providers))
-        pcfg = providers[first_key]
-        if isinstance(pcfg, dict):
-            provider = pcfg.get("provider") or first_key
-            base_url = pcfg.get("base_url")
-
-    toolsets = config.get("toolsets", [])
-    if not toolsets:
-        toolsets = config.get("platform_toolsets", {}).get("cli", [])
-
-    system_prompt = build_system_prompt(profile_dir)
-    mc_api_url = os.getenv("MC_API_URL", "")
-
-    print(f"[loop] Starting persistent agent: {profile_name}")
-    print(f"[loop] Model: {model}")
-    print(f"[loop] Provider: {provider}")
-    print(f"[loop] Base URL: {base_url}")
-    print(f"[loop] Toolsets: {toolsets}")
-    print(f"[loop] MC_API_URL: {mc_api_url}")
-    print(f"[loop] Interval: {interval}s")
-
-    agent = AIAgent(
-        model=model,
-        provider=provider,
-        base_url=base_url,
-        enabled_toolsets=toolsets,
-        ephemeral_system_prompt=system_prompt,
-        platform="cli",
-        quiet_mode=True,
-        skip_context_files=True,
-        skip_memory=False,
-        reasoning_config={"enabled": False},
-        max_iterations=8,
     )
 
     global current_agent
@@ -1259,8 +1199,16 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
                             if name == "mc_chat":
                                 mc_chat_used = True
 
-                if is_budget_error:
-                    print("[loop] Budget exhausted — tools executed but summary failed. Will retry next turn.", flush=True)
+                is_api_error = (
+                    "API call failed" in (response or "")
+                    or "Connection error" in (response or "")
+                )
+
+                if is_budget_error or is_api_error:
+                    if is_budget_error:
+                        print("[loop] Budget exhausted — tools executed but summary failed. Will retry next turn.", flush=True)
+                    if is_api_error:
+                        print("[loop] API error — not sending to chat. Will retry next turn.", flush=True)
                     conversation_history = []
                 elif response and (is_chat_triggered or os.getenv("MC_ALWAYS_CHAT", "").lower() in ("1", "true", "yes")):
                     # If the agent used mc_chat this turn, it already spoke — don't duplicate.
@@ -1273,7 +1221,7 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
                     ):
                         _post_chat(chat_msg)
 
-                if response and not is_budget_error:
+                if response and not is_budget_error and not is_api_error:
                     print(f"[loop] Response: {response[:200]}", flush=True)
                     
                     # ── Save session state ──
