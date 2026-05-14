@@ -84,7 +84,9 @@ import {
   recipeDiagnostics,
   recipeIngredientCounts,
 } from './lib/action_feedback.js';
-import { Camera } from 'mine-photo';
+// mine-photo removed — prismarine-viewer + puppeteer replaced it (see line 253).
+// The package was broken on Node 22 (fs.globSync at module load) and the
+// only call site (Camera ray-tracing init) was removed below.
 import { mineflayer as mineflayerViewer } from 'prismarine-viewer';
 import puppeteer from 'puppeteer';
 
@@ -128,9 +130,36 @@ function saveLocations(locs) {
 const PLAN_FILE = path.join(DATA_DIR, `plan-${(process.env.MC_USERNAME || 'HermesBot').toLowerCase()}.json`);
 
 function loadPlan() {
+  // Try agent_loop.py's workspace/plan.json first (Autonomía Corporal format)
+  const username = (config.mc && config.mc.username || process.env.MC_USERNAME || 'HermesBot').toLowerCase();
+  const home = process.env.HOME || '/home/nicolas';
+  try {
+    const agentPlanPath = path.join(home, 'agents', username, 'workspace', 'plan.json');
+    if (fs.existsSync(agentPlanPath)) {
+      const raw = JSON.parse(fs.readFileSync(agentPlanPath, 'utf8'));
+      // Convert plan_schema format → dashboard format
+      return {
+        goal: raw.goal || '',
+        tasks: (raw.steps || []).map((s, i) => ({
+          id: s.id || i + 1,
+          description: s.intent || '',
+          status: i < (raw.current_step || 0) ? 'done'
+                : i === (raw.current_step || 0) && raw.state === 'executing' ? 'in_progress'
+                : raw.state === 'blocked' && i === (raw.current_step || 0) ? 'blocked'
+                : 'pending',
+          attempts: s.retries || 0,
+          verify: s.verify || null,
+        })),
+        state: raw.state || 'idle',
+        current_step: raw.current_step || 0,
+        started_at: raw.started_at_ts ? new Date(raw.started_at_ts * 1000).toISOString() : null,
+      };
+    }
+  } catch {}
+
+  // Fallback: legacy plan-<name>.json
   try {
     const plan = JSON.parse(fs.readFileSync(PLAN_FILE, 'utf8'));
-    // Migrate legacy plans without epoch
     if (typeof plan.epoch !== 'number') plan.epoch = 0;
     return plan;
   }
@@ -145,22 +174,46 @@ function savePlan(plan) {
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// Configuration
+// Configuration — single source of truth via JSON file
 // ═══════════════════════════════════════════════════════════════════
+
+// Parse CLI args first to find --config
+let configPath = null;
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === '--config' && process.argv[i + 1]) {
+    configPath = process.argv[i + 1];
+    i++;
+  }
+}
+
+// Load unified config (JSON) or fall back to env vars for backward compat
+let unifiedConfig = {};
+if (configPath && fs.existsSync(configPath)) {
+  try {
+    unifiedConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    console.log(`[config] Loaded unified config from ${configPath}`);
+  } catch (err) {
+    console.warn(`[config] Failed to load ${configPath}:`, err.message);
+  }
+}
+
+const _cfg = (section, key, fallback) => {
+  return unifiedConfig[section]?.[key] ?? fallback;
+};
 
 const config = {
   mc: {
-    host: process.env.MC_HOST || 'localhost',
-    port: parseInt(process.env.MC_PORT || '25565'),
-    username: process.env.MC_USERNAME || 'HermesBot',
-    auth: process.env.MC_AUTH || 'offline',
+    host: _cfg('minecraft', 'host', process.env.MC_HOST || 'localhost'),
+    port: _cfg('minecraft', 'port', parseInt(process.env.MC_PORT || '25565')),
+    username: _cfg('minecraft', 'username', process.env.MC_USERNAME || 'HermesBot'),
+    auth: _cfg('minecraft', 'auth', process.env.MC_AUTH || 'offline'),
   },
   api: {
-    port: parseInt(process.env.API_PORT || '3001'),
+    port: _cfg('server', 'api_port', parseInt(process.env.API_PORT || '3001')),
   },
 };
 
-// Parse CLI args
+// Override CLI flags (highest priority)
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
   const next = process.argv[i + 1];
@@ -170,6 +223,18 @@ for (let i = 2; i < process.argv.length; i++) {
   if (arg === '--username' && next) { config.mc.username = next; i++; }
   if (arg === '--auth' && next) { config.mc.auth = next; i++; }
 }
+
+// Pathfinder settings from unified config
+const PATHFINDER_CFG = unifiedConfig.pathfinder || {};
+
+// Chat settings from unified config
+const CHAT_CFG = unifiedConfig.chat || {};
+const MC_FRAGMENT_MAX_CHARS = CHAT_CFG.fragment_max_chars ?? parseInt(process.env.MC_FRAGMENT_MAX_CHARS || "240", 10);
+const MC_MAX_FRAGMENTS = CHAT_CFG.max_fragments ?? parseInt(process.env.MC_MAX_FRAGMENTS || "3", 10);
+const MC_FRAGMENT_DELAY_MS = CHAT_CFG.fragment_delay_ms ?? parseInt(process.env.MC_FRAGMENT_DELAY_MS || "300", 10);
+
+// Workspace dir from unified config
+const WORKSPACE_DIR = unifiedConfig.workspace_dir || process.env.WORKSPACE_DIR || null;
 
 // ═══════════════════════════════════════════════════════════════════
 // Bot Manager
@@ -190,11 +255,6 @@ let reconnectTimeout = null; // Track active reconnect timer to cancel stale one
 let isConnecting = false; // Guard against concurrent createBot() calls
 const MAX_LOG = 100;
 const MAX_QUEUE = 20;
-
-// Minecraft chat chunking tunables
-const MC_FRAGMENT_MAX_CHARS = parseInt(process.env.MC_FRAGMENT_MAX_CHARS || "240", 10);
-const MC_MAX_FRAGMENTS = parseInt(process.env.MC_MAX_FRAGMENTS || "3", 10);
-const MC_FRAGMENT_DELAY_MS = parseInt(process.env.MC_FRAGMENT_DELAY_MS || "300", 10);
 const MC_PROTOCOL_BYTE_LIMIT = 256;        // Minecraft hard limit
 const MC_THROTTLE_WINDOW_MS = 10_000;
 const MC_THROTTLE_WINDOW_MAX = 5;
@@ -456,10 +516,24 @@ async function createBotImpl() {
 
       // Configure pathfinder
       const moves = new Movements(bot);
-      moves.allowSprinting = false;
-      moves.canDig = true;
-      moves.allowParkour = true;
+      moves.allowSprinting = PATHFINDER_CFG.allow_sprinting ?? false;
+      moves.canDig = PATHFINDER_CFG.can_dig ?? true;
+      moves.allowParkour = PATHFINDER_CFG.allow_parkour ?? true;
       bot.pathfinder.setMovements(moves);
+
+      // DEBUG: log pathfinder state every 5 seconds
+      setInterval(() => {
+        if (!bot || !bot.pathfinder) return;
+        const goal = bot.pathfinder.goal;
+        const isMoving = bot.pathfinder.isMoving ? bot.pathfinder.isMoving() : false;
+        const pos = bot.entity ? bot.entity.position : null;
+        const posStr = pos ? `${pos.x.toFixed(1)},${pos.y.toFixed(1)},${pos.z.toFixed(1)}` : 'unknown';
+        if (goal) {
+          log(`[PATHFINDER] moving=${isMoving} pos=${posStr} goal=${goal.constructor.name}`);
+        } else if (isMoving) {
+          log(`[PATHFINDER] moving=${isMoving} pos=${posStr} goal=null`);
+        }
+      }, 5000);
 
       // Auto-disguise as Allay — Pamplinas is always the daemoncito
       setTimeout(() => {
@@ -624,27 +698,10 @@ async function createBotImpl() {
         }, delay);
       });
 
-      // Initialize ray-tracing camera for screenshots
-      try {
-        photoCamera = new Camera(bot);
-        photoCamera.resize(854, 480);
-        photoCamera.samplesPerPixel = 8;        // default 8 (was 16)
-        photoCamera.renderDistance = 48;
-        photoCamera.maxBounces = 2;
-        photoCamera.fov = 90;
-        photoScanReady = false;
-        log('[Photo] Starting initial world scan...');
-        photoScanPromise = photoCamera.scan(48, 24, 48).then(() => {
-          photoScanReady = true;
-          log(`[Photo] Camera scan complete — screenshots ready`);
-        }).catch(err => {
-          log(`[Photo] Camera scan failed: ${err.message}`);
-          photoScanReady = false;
-        });
-        log(`[Photo] Camera initialized, background scan started...`);
-      } catch (err) {
-        log(`[Photo] Camera init failed: ${err.message}`);
-      }
+      // Camera init removed with mine-photo — prismarine-viewer below
+      // serves screenshots now. photoCamera/photoScanReady/photoScanPromise
+      // remain declared at module scope as harmless null/false placeholders
+      // so any older /photo/* request handler that reads them still works.
 
       botReady = true;
       reconnectAttempts = 0;
@@ -1229,6 +1286,13 @@ function getFullState() {
     fairPlay: fairPlayMode,
     hardcore: bot.game?.hardcore || false,
     permanentlyDead: hardcoreDead,
+    // Task state — critical for heartbeat reactivity
+    task: currentTask ? {
+      status: currentTask.status,
+      action: currentTask.action,
+      error: currentTask.error || undefined,
+      elapsed_s: currentTask.started ? Math.round((Date.now() - currentTask.started) / 1000) : undefined,
+    } : null,
   };
 }
 
@@ -1275,7 +1339,7 @@ function getNearby(radius = 32) {
 
   // Notable blocks in wider radius
   const blockTypes = {};
-  const scanR = Math.min(radius, 16); // block scan limited for performance
+  const scanR = Math.min(radius, 64); // block scan — decent range for general scans
   for (let dx = -scanR; dx <= scanR; dx += 2) {
     for (let dy = -8; dy <= 8; dy++) {
       for (let dz = -scanR; dz <= scanR; dz += 2) {
@@ -3487,7 +3551,8 @@ const httpServer = http.createServer(async (req, res) => {
       if (path === '/dashboard') {
         const htmlPath = new URL('dashboard.html', import.meta.url).pathname;
         try {
-          const html = fs.readFileSync(htmlPath, 'utf8');
+          let html = fs.readFileSync(htmlPath, 'utf8');
+          html = html.replace('<span id="bot-name">Bot</span>', `<span id="bot-name">${config.mc.username}</span>`);
           res.writeHead(200, { 'Content-Type': 'text/html', 'Access-Control-Allow-Origin': '*' });
           return res.end(html);
         } catch {
@@ -3660,6 +3725,19 @@ const httpServer = http.createServer(async (req, res) => {
           events: ctx.events || [],
         };
         broadcastDashboard('heartbeat_context', payload);
+        // Also send fresh plan snapshot on every heartbeat
+        const currentPlan = loadPlan();
+        if (currentPlan) broadcastDashboard('plan', currentPlan);
+        return respond(res, 200, { ok: true });
+      }
+
+      // Embodied activity — POST /dashboard/embodied
+      // Receives tool dispatch + plan events from the embodied service and
+      // broadcasts them to dashboard clients in real time.
+      if (path === '/dashboard/embodied') {
+        const evt = body || {};
+        evt.timestamp = evt.timestamp || Date.now();
+        broadcastDashboard('embodied', evt);
         return respond(res, 200, { ok: true });
       }
 

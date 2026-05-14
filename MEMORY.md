@@ -177,6 +177,46 @@ platform_toolsets:
 
 These changes are global (affect all platforms) but are backward-compatible.
 
+## Autonomía Corporal — Autonomous Plan Execution
+
+**Implemented 2026-05-10.** Two new modules in `agents/`:
+
+### `plan_schema.py` — Data model
+- `PlanState` enum: IDLE → EXECUTING → BLOCKED → ESCALATED → REPLANNING → COMPLETED
+- `DangerLevel` enum with explicit taxonomy (per GePeTo review)
+- `VerifyType` enum: inventory_has, area_clear, position_reached, block_placed, entity_nearby
+- `Step` dataclass: id, intent, verify, max_retries, retries, backoff_base
+- `Plan` dataclass: goal, steps, current_step, state, timeouts
+- Serde: `load_plan()` / `save_plan()` → `workspace/plan.json` (atomic write via temp file)
+
+### `autonomous_loop.py` — Finite-state controller
+- Reads plan from `workspace/plan.json`, executes steps via `POST /intent` to embodied service
+- Machine-checkable verification against bot server API
+- Exponential backoff on retry (2^retries seconds), max 3 retries
+- Confidence gate: if `operational_risk` high/critical → escalate immediately
+- Structured JSON logging for every decision
+- Idle heartbeat: world_state injection via Gemma every ~30s when no plan active
+
+### Integration
+- `daemoncraft.py`: launches `agent_loop.py --interval 7` (single mode, plan-driven)
+- `workspace.py`: creates `workspace/` subdir, writes `EMBODIED_SERVICE_URL` and `PLAN_FILE` to `.env`
+- `cmd_daemon`: assumes workspace already bootstrapped by `cmd_start`; only restarts crashed processes
+- `cmd_update`: backs up `plan.json` from `~/agents/<name>/` before wipe, restores after `cmd_start`
+
+**⚠️ Template update rule:** Every code change that affects the agent runtime (env vars, directory structure, loop behavior, SOUL composition) must be verified against ALL paths that create or update agent workspaces:
+  1. `cmd_start` — bootstrap_agent_workspace + SOUL composition → `~/agents/<name>/`
+  2. `cmd_update` — wipe + cmd_start + restore plan.json
+  3. `cmd_daemon` — crash restart (assumes workspace exists)
+  4. `workspace.py` — bootstrap_agent_workspace (creates .env, config.yaml, venv, workspace/)
+  If a change touches one path, verify the others still produce a working agent. Never leave dead code paths that reference old directory structures (~/.hermes/profiles/).
+
+### Wake-up triggers (Steve escalation)
+- `plan_complete` — all steps done
+- `step_failed` — step exhausted max_retries
+- `danger_critical` — irreversible_action, security_risk, plan_corruption
+- `plan_timeout` — no advance in 5 min
+
+
 ## Agent Operations & Troubleshooting
 
 ### Starting / Stopping / Updating Agents
@@ -299,7 +339,7 @@ The active Hermes install at `~/.hermes/hermes-agent` is **NEVER** to be directl
 
 **Common pitfall:** Running `ls server/plugins/` shows only `denizen`. The JARs are in `server/data/plugins/`.
 
-### Plugin List (confirmed loaded)
+### Plugin List (confirmed loaded — 15 total, post-PR merge)
 - `multiverse-core.jar` (4.3.14) — world management
 - `worldedit-bukkit-7.4.2.jar` — WorldEdit
 - `citizens2.jar` + `Citizens/` — NPC framework
@@ -308,6 +348,14 @@ The active Hermes install at `~/.hermes/hermes-agent` is **NEVER** to be directl
 - `floodgate-spigot.jar` + `floodgate/` — auth bridge
 - `LibsDisguises.jar` + `LibsDisguises/` — entity disguises
 - `packetevents-spigot-2.12.1.jar` — packet API
+- `ChatFilter.jar` + `ChatFilter/` — chat moderation
+- `CoreProtect.jar` + `CoreProtect/` — block logging / rollback
+- `DecentHolograms.jar` + `DecentHolograms/` — floating text / holograms
+- `LuckPerms.jar` + `LuckPerms/` — permissions
+- `Plan.jar` + `Plan/` — server analytics / metrics web UI
+- `SkinsRestorer.jar` + `SkinsRestorer/` — custom skins
+- `TAB.jar` + `TAB/` — tab list / scoreboard / nametags
+- *(PlaceholderAPI is also installed as a dependency for TAB/SkinsRestorer)*
 
 ## Cast.conf Persistence After Reboot
 
@@ -534,6 +582,18 @@ Key phases:
 7. ✓ Integration test: spawn Landfolk cast
 8. ✓ Deploy Landfolk mode on live server
 
+## Completed This Session (2026-05-03)
+
+- **PR #2 (Geyser/Bedrock)**: Merged. Geyser-Spigot plugin + Geyser config + `allow-non-mojang-profiles` for offline-mode crossplay.
+- **PR #3 (Server Setup)**: Merged. 8 new plugins: ChatFilter, CoreProtect, DecentHolograms, LuckPerms, Plan, SkinsRestorer, TAB, PlaceholderAPI. Docker compose reorganized with `plugins` profile.
+- **PR #4 (DC-131 — Safety)**: Merged. ChatFilter config (no curse words), `ENFORCE_WHITELIST: "false"` (disabled per user request for local testing). Conflicts resolved in docker-compose.yml.
+- **PR #5 (DC-132 — Observability)**: Merged. Plan plugin + agent metrics JSONL logging. Conflicts resolved in docker-compose.yml.
+- **PR #6 (Client Packs)**: Merged. `docs/` no longer ignored; client packs documentation preserved. Conflicts resolved in `.gitignore`.
+- **Post-merge fixes**: Removed duplicate `geyser-spigot.jar` from volume; fixed `server/geyser/cache/` permissions (chown 1000:1000); set `DIFFICULTY: peaceful` in docker-compose.yml.
+- **Server recreation**: Container recreated with `--force-recreate`. All 15 plugins confirmed loaded and healthy.
+- **kanban.db corruption**: Gateway failed with "file is not a database". Root cause: corrupted SQLite header. Fixed by backing up and recreating `kanban.db`, then restarting `hermes-gateway.service`.
+- **Steve + NicoElViejoGamer**: Both online on live server after merge.
+
 ## Completed This Session (2026-05-02)
 
 - **DC-112 Single-LLM Architecture**: Implemented and tested. Gateway owns all cognition; agent_loop is heartbeat injector only.
@@ -567,7 +627,7 @@ NEVER change LLM provider or model configurations without explicit user confirma
 - **State**: Per-agent workspace isolation in Hermes profiles
 - **Tests**: 3 automated test suites (tools, configs, profiles)
 - **Deploy**: Landfolk cast (5 agents) running on live Minecraft server
-- **Lattice**: Now used via terminal CLI (skill: lattice-cli). MCP server disabled.
+- **Kanban**: Task tracking via Hermes Kanban (`hermes kanban --board daemoncraft`). Dispatcher OFF — manual mode only.
 - **Config**: Removed mcp_servers from ~/.hermes/config.yaml
 - **Daemon mode**: Implemented supervisor loop that restarts dead agents/bots (DC-13)
 - **Toolset restriction**: Stripped terminal/file/web from agents to prevent rogue subprocesses
@@ -590,11 +650,39 @@ NEVER change LLM provider or model configurations without explicit user confirma
 - **Pamplinas team**: Added to daemoncraft_vis datapack (light_purple team, coords HUD)
 - **Hover removed**: Spring-damper hover physics removed — interfered with pathfinder/follow movement. Pamplinas now uses standard creative flight only.
 
-## Lattice Task Status
+## Kanban Task Tracking (migrated from Lattice 2026-05-08)
 
-Done: DC-1 through DC-8, DC-10 through DC-28, DC-68 through DC-76, DC-95 through DC-112, DC-118 through DC-122  
-Cancelled: DC-78 (Multiverse Pipeline), DC-80 (Lobby Matrix), DC-82 (Showroom), DC-83 (Relocatable blueprints) — discarded in favor of in-world design (2026-04-28)  
-Backlog: DC-77 (error frequency tracker), DC-79 (blueprint conversion), DC-81 (blueprint compiler), DC-84 (regeneration), DC-85 through DC-91 (in-world blueprint engine), DC-111 (spike: Hermes /voice mode), DC-123 (dashboard/TTS regression after DC-112)
+Board: `hermes kanban --board daemoncraft`
+Status: manual mode (dispatcher OFF). All tasks in triage — reviewed together via web dashboard.
+CLI: `hermes kanban --board daemoncraft list|show|create|comment|complete|...`
+
+Active tasks migrated: 64 (all non-done/non-cancelled from Lattice).
+Done tasks (100) not migrated — kept as historical record in .lattice.backup/.
+
+### Epic: DC-124 / DC-126 — Server Setup Overhaul
+
+**Status: IN PROGRESS (2026-05-03).**
+
+The original DC-124 was "Per-profile fairPlayMode" (backlog). The Server Setup Overhaul epic is now tracked as **DC-126** in Kanban ("Epic: Server Setup Overhaul -- Visual & Infra Upgrade", triage).
+
+**What was merged today (PRs #2–#6):**
+- PR #2: Geyser/Bedrock crossplay support
+- PR #3: Plugin infrastructure (ChatFilter, CoreProtect, DecentHolograms, LuckPerms, Plan, SkinsRestorer, TAB, PlaceholderAPI)
+- PR #4: Safety/whitelist (disabled for local testing)
+- PR #5: Observability (Plan plugin + metrics JSONL)
+- PR #6: Client packs documentation
+
+**Post-merge fix — WorldEdit wand:** Default wand item is `wooden_axe`, which intercepts left-clicks and shows "First position set to..." instead of breaking blocks. Changed to `blaze_rod` in `server/data/plugins/WorldEdit/config.yml`. This change is live in the container volume but NOT in git (server/data/ is .gitignored). Needs persistence mechanism.
+
+**Remaining work (now in Kanban):**
+- Image SHA pin + plugin version inventory
+- SkinsRestorer + DecentHolograms visual configuration
+- `daemoncraft.mrpack` Java client pack
+- `daemoncraft.mcpack` Bedrock client pack
+- SOUL-rolemaster stage-tools cheatsheet
+- Persist plugin configs (WorldEdit wand, etc.) across container recreates
+
+**Deferred per original plan:** multi-server mesh, Velocity proxy, Terraform, pre-built worlds.
 
 ### Epic: DC-105 — Unified Social Routing
 
@@ -665,17 +753,18 @@ Dashboard panels BOT MIND, PLAN & GOALS, BACKGROUND TASK are empty because agent
 
 **Replaced by:** DC-85 through DC-91 (in-world blueprint engine).
 
-## Current State
+## Current State (2026-05-03)
 
-**Phase 1 is complete.** All Hermescraft primitives have been migrated and improved.
-**DC-105 (Unified Social Routing) is DONE** — merged to main (2026-05-02).
-**DC-112 (Single-LLM Architecture) is DONE** — gateway owns all cognition, loop is heartbeat injector. Merged to main via `feat/dc-112-daemoncraft-gateway` (2026-05-02).
-**DC-123 (Dashboard/TTS regression) is BACKLOG** — dashboard panels empty after DC-112, TTS relay broken.
-Companion and Landfolk modes are **legacy test modes** and will be deprecated.
+**All Fede654 PRs merged (#2–#6).** Server recreated with 15 plugins. Difficulty: peaceful. Whitelist: disabled (for local testing). Container healthy. Geyser/Bedrock crossplay active.
+
+**DC-105 (Unified Social Routing)**: DONE — merged to main (2026-05-02).
+**DC-112 (Single-LLM Architecture)**: DONE — gateway owns all cognition, loop is heartbeat injector. Merged to main via `feat/dc-112-daemoncraft-gateway` (2026-05-02).
+**DC-124 (Server Setup Overhaul)**: IN PROGRESS — PRs #3, #4, #5, #6 merged. Remaining: DC-125 (stabilize), DC-127 (visual), DC-128 (Java client pack), DC-129 (Bedrock client pack), DC-130 (docs).
+**DC-123 (Dashboard/TTS regression)**: BACKLOG — dashboard panels empty after DC-112, TTS relay broken.
 
 **Agent model:** MiniMax-M2.7 (via minimax provider, anthropic_messages api_mode for prompt caching).
 
-**Active development (2026-05-03):** Debugging session with ChatGPT identified that Steve's mc_* tools fail because they resolve the bot API URL from a stale process-global `MC_API_URL=3002` (from `hermes-gateway.service` Environment=) instead of the active cast's port (3001). Session routing, profile selection, and model/provider are all correct. The tools ARE present in the LLM session. The bug is endpoint resolution. No code changes made yet — architectural path needs discussion.
+**Players online:** Steve (agent), NicoElViejoGamer (human).
 
 **Sandbox mode:** ENDED (2026-05-02). Deploy will be updated via `hermes update` instead of manual file copying.
 
@@ -683,11 +772,8 @@ Companion and Landfolk modes are **legacy test modes** and will be deprecated.
 
 ## Known Issues / Next Steps
 
-- **Endpoint resolution bug (ACTIVE — 2026-05-03):** Steve's mc_* tools hit stale port 3002 because `minecraft_tools.py` reads `MC_API_URL` from a process-global env var set in `hermes-gateway.service`. The active cast runs on port 3001. There are three competing truths for bot endpoint:
-  1. `~/.config/daemoncraft/cast.conf` + profile `~/.hermes/profiles/steve/.env` (port 3001 — correct for current cast)
-  2. `~/.hermes/config.yaml` `platforms.daemoncraft.extra.bot_api_url` (port 3001 — correct but not read by tools)
-  3. `hermes-gateway.service` `Environment=MC_API_URL=3002` (port 3002 — stale, but this is what tools actually use)
-  `minecraft_tools.py` is untracked in both repos (ad-hoc drop-in). `check_minecraft_available()` returns True even on connection failure. Architectural fix needed: derive bot URL per DaemonCraft session, not from global env var.
+- **Endpoint resolution bug (ACTIVE — 2026-05-03):** Steve's mc_* tools hit stale port 3002 because `minecraft_tools.py` reads `MC_API_URL` from a process-global env var set in `hermes-gateway.service`. The active cast runs on port 3001. Architectural fix needed: derive bot URL per DaemonCraft session, not from global env var.
+- **DC-124 remaining tasks**: DC-125 (image SHA pin, rolemaster.yaml model fix, plugin version inventory), DC-127 (SkinsRestorer + DecentHolograms visual config), DC-128 (`daemoncraft.mrpack` Java client pack), DC-129 (`daemoncraft.mcpack` Bedrock client pack), DC-130 (SOUL-rolemaster stage-tools cheatsheet).
 - **Quest phase engine**: Implemented. Phases have triggers, objectives, and `timeout_minutes`. `record_activity` resets timer. `check_timeout` auto-abandons stale quests. Players can retake or restart.
 - **Scoreboard sensor architecture**: Consolidated 3-command API. `setup_sensors` creates scoreboards + registers metadata. `poll_sensors` batch-checks all sensors (runs poll_command for dummies, reads native scores for real criteria, auto-resets fired sensors). `cleanup_sensors` removes all. Bot server.js has native `GET /scoreboard?objective=X&player=Y` endpoint via Mineflayer API. `check_score` uses this endpoint instead of parsing chat.
 - **Sensor persistence**: `active_sensors` tracked in `story.json` as `{name, criterion, poll_command}`. `setup_sensors` is idempotent — safe to call on every startup. State survives server/agent restarts.
@@ -795,7 +881,7 @@ Minecraft Agent Error Feedback Pattern: Agents require actionable tool errors to
 
 The agent loop for Minecraft bots ('agent_loop.py') maintains a 30s interval but lacks aggressive backoff or jitter, which previously caused token quota exhaustion on expensive models like kimi-k2.6 when running a 7-bot cast. Usage optimization (switching to MiniMax-M2.7) and aggressive history trimming are preferred to preserve coding tokens.
 
-DaemonCraft Planning Architecture: User prefers persistent, long-term planning over reactive loops. Agents should use a structured Goal & Task system (JSON-based) that persists across turns. Explicit support for a 'Rolemaster' mode (Game Master agent driving narrative/world events). Interest in using Lattice (or a similar dashboard) for real-time visibility and inter-agent coordination of these plans. Strategy roles should be assigned to specific agents for collective orchestration.
+DaemonCraft Planning Architecture: User prefers persistent, long-term planning over reactive loops. Agents should use a structured Goal & Task system (JSON-based) that persists across turns. Explicit support for a 'Rolemaster' mode (Game Master agent driving narrative/world events). Interest in using Kanban (or a similar dashboard) for real-time visibility and inter-agent coordination of these plans. Strategy roles should be assigned to specific agents for collective orchestration.
 
 ---
 
@@ -859,6 +945,93 @@ Mineflayer-pathfinder v2.4.5 has a bug where `allowSprinting = true` causes the 
 - After login, `--print` works reliably in non-interactive `terminal()` calls.
 - The `claude` binary in `~/.npm-global/bin/` may differ from the one in `~/.local/bin/` (check `which claude`). Ensure PATH priority if there are conflicts.
 - Do NOT pipe large diffs via stdin to `claude -p` without `--dangerously-skip-permissions` or the tool approval prompts will hang the subprocess.
+
+---
+
+## CRITICAL: Template Backport Rule (2026-05-10)
+
+**NEVER make runtime-only changes to bots.** Every change — whether to config, SOUL, behavior, tools, env vars — MUST be backported to the source templates:
+
+| Change location | Backport to |
+|---|---|
+| `~/agents/<name>/hermes-home/config.yaml` | `workspace.py` (config dict) |
+| `~/agents/<name>/hermes-home/SOUL.md` | `SOUL-base.md` + `prompts/<template>.md` |
+| `~/agents/<name>/hermes-home/.env` | `workspace.py` (env_content f-string) |
+| `Hermes config (~/.hermes/config.yaml)` | If DaemonCraft-specific, `workspace.py` |
+
+Without backporting, `daemoncraft.py update companion` wipes and regenerates workspaces from templates, losing ALL runtime changes. This caused repeated regressions on 2026-05-10.
+
+## Multi-Agent Debugging & Ghost Process Hygiene (2026-05-11)
+
+**Problem we keep having:** "No sabemos qué está inicializado, entra basura, nos volvemos locos." Below are the concrete failure patterns found today and their signatures.
+
+### Ghost Agents — Pamplinas
+- **Status:** DISABLED (`systemctl --user disable hermes-gateway@pamplinas`). If active again, someone re-enabled it or a deploy recreated the service.
+- **Symptom:** Constant storm of MiniMax HTTP 401 errors appearing in Minecraft chat.
+- **Root cause:** Pamplinas had an invalid MiniMax API key and retried endlessly.
+- **Detection:** `systemctl --user list-units --type=service --state=running | grep hermes-gateway` — verify ONLY expected agents are running.
+
+### Chat Attribution Is Not Identity
+- **Symptom:** `<Steve> API failed after 3 retries — Connection error.`
+- **Reality:** The error came from **Pamplinas**, not Steve. In DaemonCraft, any bot can inject messages into the shared chat bridge.
+- **Rule:** Before blaming the apparent speaker, verify the actual PID via `journalctl --user -u hermes-gateway@<name>`.
+
+### Gateway Session Corruption — "Interrupt recursion depth 3"
+- **Symptom:** Agent responds only with `🕊️` and `⚡ Interrupting current task...` repeatedly, never producing real text.
+- **Root cause (gAndy):** Session accumulated **8 unhandled API call interrupts**. The gateway cannot recover from stacked interrupts.
+- **Fix:** `systemctl --user restart hermes-gateway@<name>` (clean restart, not stop/start — `--replace` flag handles session wipe).
+- **Prevention:** If an agent is stuck for >2 minutes, restart before the interrupt queue deepens.
+
+### MiniMax Intermittent Failures
+- **Symptom:** `APIConnectionError` or HTTP 401 from MiniMax in Hermes, but `curl` direct to `https://api.minimax.io/anthropic/v1/messages` works.
+- **Observation:** Errors are transient. Steve and gAndy keys both have 125 chars and are valid. The 401s may be rate-limit edge cases or auth propagation delays.
+- **Debug:** Always test direct curl with the agent's own `.env` before assuming key corruption.
+
+### Gemma-Andy Parse Errors (Embodied Service)
+- **Symptom:** `Tool embodied_plan returned error: parse_failed — unparseable Gemma-Andy output (no JSON braces found)`
+- **Impact:** Non-blocking — the bot retries or falls back. But it means Ollama/Gemma occasionally returns plain text instead of structured JSON.
+- **Note:** The model `gemma-andy:e4b-v2-2-3-q8_0` is the correct one. Oráculo uses `gemma4:e4b-it-q8_0` (inexistent) — that's Sai's domain.
+
+### Quick Health Check Script
+```bash
+# Verify only expected agents are running
+systemctl --user list-units --type=service --state=running | grep hermes-gateway
+
+# Verify bots are connected
+curl -s http://localhost:3001/health && curl -s http://localhost:3002/health
+
+# Check for recent errors across all agents (last 5 min)
+journalctl --user --since '5 minutes ago' | grep -iE 'error|fail' | grep -vE 'providers.minimax|ollama_call_done|intent_done'
+```
+
+## Modpack / Prism Launcher — NVIDIA GPU Routing (2026-05-11)
+
+**Problem:** Prism Launcher (Flatpak) renders Minecraft on Intel UHD Graphics instead of NVIDIA RTX 2060, giving ~5-7 FPS even on low settings.
+
+**Root cause:** Flatpak sandbox does not inherit host PRIME environment variables. Minecraft's OpenGL renderer defaults to the integrated GPU.
+
+**Solution:** Set Flatpak override for Prism Launcher to force NVIDIA PRIME offload:
+
+```bash
+flatpak override --user --env=__NV_PRIME_RENDER_OFFLOAD=1 --env=__GLX_VENDOR_LIBRARY_NAME=nvidia --env=__VK_LAYER_NV_optimus=NVIDIA_only org.prismlauncher.PrismLauncher
+```
+
+**Verify:**
+```bash
+flatpak override --user --show org.prismlauncher.PrismLauncher
+```
+Should show the three env vars under `[Environment]`.
+
+**Check in-game:** Launch instance, look for log line:
+```
+OpenGL renderer: NVIDIA GeForce RTX 2060/PCIe/SSE2
+```
+
+**Notes:**
+- `prime-select` is NOT installed on this system — the override is the cleanest path.
+- Laptop is always plugged in (no battery), so disabling Intel/Optimus power-saving is fine.
+- Do NOT add `[EnvironmentVariables]` to `instance.cfg` — Prism Launcher does not use that format. Flatpak override is the correct layer.
+- Shader pack (Complementary Reimagined) should be toggled via `K` in-game once NVIDIA is confirmed working.
 
 ---
 

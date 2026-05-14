@@ -1,12 +1,27 @@
 #!/usr/bin/env python3
 """
-Hermes-native persistent agent loop for Minecraft bots.
+DaemonCraft agent loop — Autonomía Corporal.
 
-Event-driven: chat messages arrive via WebSocket and trigger turns immediately.
-Idle heartbeat runs every 30s when no chat activity.
+Runs alongside the per-agent gateway. Two modes seamlessly integrated:
+
+  1. PLAN ACTIVE → autonomous execution via Gemma-Andy ($0/call).
+     Reads workspace/plan.json, feeds steps to embodied service,
+     verifies against machine-checkable predicates, advances or escalates.
+
+  2. NO PLAN → idle heartbeat injector.
+     Gathers world state and sends to gateway every ~30s.
+
+Infrastructure threads (always running):
+  - WebSocket listener (chat tracking, quest events, interrupts)
+  - Quest engine (blueprint phase advancement via scoreboards)
+  - Daemon guardian (creative mode + effects, conditional on DAEMON_GUARDIAN=1)
+
+CONTRACT: Steve (MiniMax $) owns plans, verification, escalations.
+Gemma-Andy (Ollama $0) owns execution of concrete intents.
+The loop is the glue: finite-state controller, not informal loop.
 
 Usage:
-    python agent_loop.py --profile stevie --prompt "Begin."
+    python agent_loop.py --profile steve --interval 7
 """
 
 import argparse
@@ -18,432 +33,504 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional
 
 # Ensure Hermes is on path
 HERMES_DIR = Path.home() / ".hermes" / "hermes-agent"
 if str(HERMES_DIR) not in sys.path:
     sys.path.insert(0, str(HERMES_DIR))
 
-from run_agent import AIAgent
+# Import plan schema from same directory (Autonomía Corporal)
+_AGENTS_DIR = Path(__file__).resolve().parent
+if str(_AGENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_AGENTS_DIR))
+from plan_schema import (
+    Plan, PlanState, DangerLevel, VerifyType, load_plan, save_plan,
+)
+from recovery_candidates import maybe_synthesize_substitute
 
 MC_API_URL = os.getenv("MC_API_URL", "http://localhost:3001")
+EMBODIED_SERVICE_URL = os.getenv("EMBODIED_SERVICE_URL", "http://localhost:7790")
 BOT_USERNAME = os.getenv("MC_USERNAME", "Steve").lower()
-# Comma-separated list of bot usernames (e.g., "eko,pamplinas,steve")
-# Used to identify bot-to-bot messages and prevent cross-bot interruptions.
-KNOWN_BOTS = set(
-    u.strip().lower()
-    for u in os.getenv("MC_KNOWN_BOTS", BOT_USERNAME).split(",")
-    if u.strip()
-)
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Session persistence
-# ═══════════════════════════════════════════════════════════════════════════════
-
-STATE_DIR = Path(os.getenv("DAEMONCRAFT_STATE_DIR", Path.home() / ".local" / "share" / "daemoncraft"))
-SESSION_STATE_FILE = STATE_DIR / "agent_session_state.json"
-SESSION_MAX_AGE_HOURS = 24  # Consider state stale after 24h
+# DC-132 metrics — append-only JSONL per cast per UTC day. The gateway
+# adapter writes turn/tool events; this loop writes heartbeats. Schema
+# is documented in scripts/agent-metrics-report.py.
+_METRICS_DIR_DEFAULT = Path.home() / ".hermes" / "metrics"
+METRICS_CAST = os.getenv("MC_METRICS_CAST", "")  # set by daemoncraft.py launcher
+METRICS_DIR = Path(os.getenv("MC_METRICS_DIR", str(_METRICS_DIR_DEFAULT)))
 
 
-def _get_session_state_path() -> Path:
-    """Get the session state file path, incorporating cast name if available."""
-    cast_name = os.getenv("CAST_NAME", "default")
-    return STATE_DIR / cast_name / "agent_session_state.json"
+def _emit_metric(kind: str, **fields) -> None:
+    """Append a JSON line to ~/.hermes/metrics/<cast>/<date>.jsonl. Best-effort.
 
-
-def save_session_state(state: dict):
-    """Persist session state to disk."""
-    try:
-        path = _get_session_state_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        state["saved_at"] = int(time.time() * 1000)
-        path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
-    except Exception as e:
-        print(f"[loop] Failed to save session state: {e}", flush=True)
-
-
-def load_session_state() -> dict | None:
-    """Load previous session state if it exists and is not stale."""
-    try:
-        path = _get_session_state_path()
-        if not path.exists():
-            return None
-        state = json.loads(path.read_text())
-        saved_at = state.get("saved_at", 0)
-        age_hours = (time.time() * 1000 - saved_at) / (1000 * 3600)
-        if age_hours > SESSION_MAX_AGE_HOURS:
-            print(f"[loop] Session state is stale ({age_hours:.1f}h old) — starting fresh", flush=True)
-            return None
-        print(f"[loop] Loaded session state from {age_hours:.1f}h ago — resuming", flush=True)
-        return state
-    except Exception as e:
-        print(f"[loop] Failed to load session state: {e}", flush=True)
-        return None
-
-
-def build_resume_prompt(state: dict) -> str:
-    """Build a prompt that brings the agent up to speed on the previous session."""
-    parts = []
-    
-    # Core context
-    last_context = state.get("last_context", "")
-    if last_context:
-        parts.append(f"Previous session context:\n{last_context}")
-    
-    # Adventure/quest state
-    adventure = state.get("adventure_state", {})
-    if adventure:
-        parts.append(f"\nActive adventure: {adventure.get('name', 'Unknown')}")
-        parts.append(f"Phase: {adventure.get('phase', 'unknown')}")
-        parts.append(f"Day: {adventure.get('day', 1)}")
-    
-    # World state (structures, locations)
-    world = state.get("world_state", {})
-    if world:
-        locs = world.get("locations", [])
-        if locs:
-            parts.append(f"\nKnown locations:")
-            for loc in locs:
-                parts.append(f"  - {loc.get('name', 'Unknown')}: {loc.get('coords', '?')}")
-    
-    # Plan state
-    plan = state.get("plan_state", {})
-    if plan and plan.get("goal"):
-        parts.append(f"\nPrevious goal: {plan.get('goal')}")
-        tasks = plan.get("tasks", [])
-        if tasks:
-            pending = [t for t in tasks if t.get("status") != "done"]
-            if pending:
-                parts.append(f"Pending tasks ({len(pending)}):")
-                for t in pending[:3]:
-                    parts.append(f"  - {t.get('description', '')}")
-    
-    # Recent chat memory
-    recent_chat = state.get("recent_chat", [])
-    if recent_chat:
-        parts.append(f"\nRecent conversation:")
-        for msg in recent_chat[-5:]:
-            parts.append(f"  {msg.get('from', 'Player')}: {msg.get('message', '')}")
-    
-    parts.append("\n---")
-    parts.append("The server restarted. Reconnect, assess your surroundings, and continue your mission. "
-                 "If the player is nearby, greet them briefly and confirm what you were working on. "
-                 "If you were building something, check its state and continue.")
-    
-    return "\n".join(parts)
-
-
-def extract_state_from_response(response: str, tool_calls: list) -> dict:
-    """Extract structured state updates from agent response and tool calls.
-    
-    Returns partial state dict that can be merged into session_state.
+    Uses a single os.write() with O_APPEND so writes shorter than PIPE_BUF
+    (typically 4 KB on Linux) are POSIX-atomic — even with concurrent writers
+    or a process kill mid-write, you can't get a half-written line. The
+    report script tolerates truncated lines anyway, but this prevents them
+    in the first place.
     """
-    state_updates = {}
-    
-    # Look for adventure/quest mentions in response
-    if response:
-        # Simple heuristics to detect adventure state
-        lower = response.lower()
-        if any(w in lower for w in ["aventura", "adventure", "quest", "misión", "mission"]):
-            # Try to extract adventure name
-            import re
-            # Match patterns like "aventura 'X'", "adventure: X", etc.
-            matches = re.findall(r'(?:aventura|adventure|quest)[\s:]*["\']?([^"\'\n.]+)', response, re.I)
-            if matches:
-                state_updates["adventure_state"] = {"name": matches[0].strip()}
-        
-        # Detect locations/coordinates
-        coord_pattern = r'\(?\s*(-?\d+)\s*,?\s*(-?\d+)\s*,?\s*(-?\d+)\s*\)?'
-        coords = re.findall(coord_pattern, response)
-        if coords:
-            locations = []
-            for c in coords[:5]:  # Max 5 locations
-                locations.append({
-                    "name": "mentioned location",
-                    "coords": f"{c[0]}, {c[1]}, {c[2]}"
-                })
-            if locations:
-                state_updates.setdefault("world_state", {})["locations"] = locations
-    
-    # Extract from tool calls
-    for tc in tool_calls:
-        name = tc.get("name", "")
-        args_str = tc.get("args", "")
+    if not METRICS_CAST:
+        return
+    try:
+        import datetime as _dt
+        now = _dt.datetime.utcnow()
+        cast_dir = METRICS_DIR / METRICS_CAST
+        cast_dir.mkdir(parents=True, exist_ok=True)
+        path = cast_dir / f"{now.date().isoformat()}.jsonl"
+        record = {
+            "ts": now.isoformat(timespec="seconds") + "Z",
+            "cast": METRICS_CAST,
+            "agent": BOT_USERNAME.capitalize(),
+            "kind": kind,
+            **fields,
+        }
+        line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         try:
-            args = json.loads(args_str) if isinstance(args_str, str) else args_str
-        except:
-            args = {}
-        
-        if name == "mc_plan":
-            action = args.get("action", "")
-            if action == "set_goal":
-                state_updates["plan_state"] = {
-                    "goal": args.get("goal", ""),
-                    "tasks": args.get("tasks", []),
-                }
-            elif action == "clear_goal":
-                state_updates["plan_state"] = {}
-        
-        elif name in ("mc_build", "mc_place"):
-            # Track building locations
-            x, y, z = args.get("x"), args.get("y"), args.get("z")
-            if x is not None and z is not None:
-                locs = state_updates.setdefault("world_state", {}).setdefault("locations", [])
-                locs.append({
-                    "name": args.get("structure", "build"),
-                    "coords": f"{x}, {y or '?'}, {z}"
-                })
-    
-    return state_updates
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception:
+        # Metrics must never break the heartbeat loop.
+        pass
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Module-level helpers (safe to call from threads)
-# ═══════════════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
+# HTTP helpers
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
 
-def log_agent_turn(turn_data: dict):
-    """Send turn data to bot server for dashboard display."""
-    payload = json.dumps(turn_data).encode("utf-8")
+def _post_json(path: str, payload: dict) -> bool:
+    """POST JSON to the bot server. Returns True on success."""
+    data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        f"{MC_API_URL}/agent/log",
-        data=payload,
+        f"{MC_API_URL}{path}",
+        data=data,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
-            pass
-    except Exception:
-        pass
-
-
-def send_heartbeat(next_turn_in: float | None = None, turn_in_progress: bool = False):
-    """Send heartbeat countdown to bot server for dashboard display."""
-    payload = json.dumps({
-        "nextTurnIn": next_turn_in,
-        "turnInProgress": turn_in_progress,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{MC_API_URL}/agent/heartbeat",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            pass
-    except Exception:
-        pass
-
-
-def _post_chat(text: str) -> None:
-    """Hand the full text to the bot server. Server does chunking + delivery.
-
-    The final_response from the model IS the chat. Hermes already separates
-    tool_calls from content at the protocol level. No parsing, no prefixes.
-    """
-    if not text:
-        return
-    text = text.strip()
-    if not text:
-        return
-    payload = json.dumps({"message": text}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{MC_API_URL}/chat/send",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            sent = data.get("fragments_sent", 0)
-            dropped = data.get("fragments_dropped", 0)
-            if dropped:
-                print(f"[loop] Chat: {sent} fragments sent, {dropped} dropped (cap)", flush=True)
+            return resp.status < 300
     except Exception as e:
-        print(f"[loop] /chat/send failed: {e}", flush=True)
+        print(f"[loop] POST {path} failed: {e}", flush=True)
+        return False
 
 
-def _safe_trim_history(messages: list, max_msgs: int = 20) -> list:
-    """Trim conversation history without breaking tool_call chains.
-
-    If a tool result message is kept, its parent assistant message (containing
-    the matching tool_call) must also be kept. Otherwise tool_call_id refs
-    become orphaned and the API rejects with 400.
-    """
-    if len(messages) <= max_msgs:
-        return messages
-
-    keep_from = len(messages) - max_msgs
-
-    # Collect all tool_call_ids from tool messages inside the proposed window
-    tool_ids_in_window = set()
-    for msg in messages[keep_from:]:
-        if msg.get("role") == "tool" and msg.get("tool_call_id"):
-            tool_ids_in_window.add(msg["tool_call_id"])
-
-    # Ensure every assistant that owns those tool_calls is also in the window
-    for i, msg in enumerate(messages):
-        if msg.get("role") == "assistant" and msg.get("tool_calls"):
-            for tc in msg["tool_calls"]:
-                tc_id = tc.get("id")
-                if tc_id and tc_id in tool_ids_in_window:
-                    keep_from = min(keep_from, i)
-
-    return messages[keep_from:]
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# Plan helpers
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def fetch_plan() -> dict:
-    """Fetch the bot's current plan from the bot server."""
+def _get_json(path: str) -> dict:
+    """GET JSON from the bot server. Returns {} on failure."""
     try:
-        with urllib.request.urlopen(f"{MC_API_URL}/plan", timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("data", {})
+        with urllib.request.urlopen(f"{MC_API_URL}{path}", timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return {}
 
 
-def format_plan(plan: dict) -> str:
-    """Format the plan as a string to inject into the prompt."""
-    if not plan or not plan.get("goal"):
-        return ""
-    goal = plan.get("goal", "")
-    tasks = plan.get("tasks", [])
-    done = sum(1 for t in tasks if t.get("status") == "done")
-    total = len(tasks)
+def send_heartbeat_context(status: dict, nearby: dict, inventory: dict, plan: dict, events: list,
+                          body_session: dict | None = None) -> bool:
+    """Send a perception snapshot to the gateway via the bot server."""
+    payload = {
+        "status": status,
+        "nearby": nearby,
+        "inventory": inventory,
+        "plan": plan,
+        "events": events,
+    }
+    if body_session:
+        payload["body_session"] = body_session
+    return _post_json("/heartbeat/context", payload)
 
-    if total > 0 and done == total:
-        return (
-            f"Your goal '{goal}' is COMPLETE. All {total} tasks finished.\n"
-            f"Announce your success to the player with mc_chat, then EITHER:\n"
-            f"  1. Ask what they'd like you to work on next\n"
-            f"  2. Set your own goal based on what would be useful (check status, inventory, surroundings)\n"
-            f"If you choose option 2, use mc_plan(action='set_goal', goal='...', tasks=[...]) to commit.\n"
+
+def send_agent_heartbeat(next_turn_in: float | None = None, turn_in_progress: bool = False):
+    """Send legacy heartbeat to bot server for dashboard display."""
+    _post_json("/agent/heartbeat", {
+        "nextTurnIn": next_turn_in,
+        "turnInProgress": turn_in_progress,
+    })
+
+
+def fetch_plan() -> dict:
+    """Fetch the bot's current plan from the bot server."""
+    try:
+        data = _get_json("/plan")
+        return data.get("data", {})
+    except Exception:
+        return {}
+
+
+def fetch_bot_status() -> dict:
+    """Fetch bot status (health, position, food, etc.)."""
+    try:
+        data = _get_json("/status")
+        return data.get("data", {})
+    except Exception:
+        return {}
+
+
+def fetch_bot_nearby() -> dict:
+    """Fetch nearby entities and blocks."""
+    try:
+        data = _get_json("/nearby")
+        return data.get("data", {})
+    except Exception:
+        return {}
+
+
+def fetch_bot_inventory() -> dict:
+    """Fetch bot inventory."""
+    try:
+        data = _get_json("/inventory")
+        return data.get("data", {})
+    except Exception:
+        return {}
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════
+# Autonomía Corporal — Plan execution (Gemma-Andy $0/call)
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════
+
+_MAX_EMBODIED_RETRIES = 3
+_EMBODIED_BACKOFF_BASE = 2.0
+
+
+def _log_event(event: str, **fields) -> None:
+    """Emit a structured JSON log line."""
+    record = {"ts": time.time(), "bot": BOT_USERNAME, "event": event, **fields}
+    print(json.dumps(record, separators=(",", ":")), flush=True)
+
+
+def call_embodied(intent: str, deadline_s: int = 20, previous_error: dict | None = None) -> dict:
+    """Call POST /intent on the embodied service. Retries with backoff."""
+    last_error = None
+    for attempt in range(_MAX_EMBODIED_RETRIES + 1):
+        payload = {"intent": intent, "deadline_seconds": deadline_s}
+        if previous_error:
+            payload["previous_error"] = previous_error
+        payload_bytes = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{EMBODIED_SERVICE_URL}/intent",
+            data=payload_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
         )
-
-    lines = [
-        f"Your current goal: {goal}",
-        f"Task progress: {done}/{total} done",
-    ]
-    for i, t in enumerate(tasks):
-        sym = {
-            "done": "[x]",
-            "in_progress": "[->]",
-            "blocked": "[!]",
-        }.get(t.get("status", ""), "[ ]")
-        desc = t.get("description", "")
-        att = f" (attempt {t.get('attempts', 0)})" if t.get("attempts") else ""
-        lines.append(f"  {sym} {i + 1}. {desc}{att}")
-    return "\n".join(lines)
+        try:
+            with urllib.request.urlopen(req, timeout=deadline_s + 10) as resp:
+                body = resp.read().decode("utf-8")
+                result = json.loads(body) if body else {"ok": True}
+            if result.get("ok") is not None:
+                return result
+        except Exception as e:
+            last_error = str(e)
+        if attempt < _MAX_EMBODIED_RETRIES:
+            delay = _EMBODIED_BACKOFF_BASE ** attempt
+            time.sleep(delay)
+    _log_event("embodied_unreachable", attempts=_MAX_EMBODIED_RETRIES + 1, last_error=last_error)
+    return {"ok": False, "_error": f"embodied_service_unreachable: {last_error}"}
 
 
-def load_profile_config(profile_name: str = "", profile_dir: Optional[Path] = None) -> tuple:
-    """Load config from a Hermes profile directory.
+def _check_danger(embodied_result: dict) -> DangerLevel | None:
+    """Extract danger level from embodied service response."""
+    plan = embodied_result.get("plan", {})
+    risk_str = plan.get("operational_risk", "")
+    if not risk_str or risk_str == "none":
+        return None
+    return DangerLevel.parse_risk(risk_str)
 
-    Accepts either a profile name (resolved via hermes_cli.profiles) or a
-    direct profile_dir path for workspace-based deployments.
+
+def verify_step(step, embodied_result: dict) -> tuple[bool, str]:
+    """Verify a step against embodied service response and bot state."""
+    verify = step.verify
+
+    if not embodied_result.get("ok"):
+        return False, f"embodied_not_ok: {embodied_result.get('_error', 'unknown')}"
+
+    execution_results = embodied_result.get("execution_results", [])
+    if not execution_results:
+        return False, "no_execution_results"
+
+    failed = [r for r in execution_results if not r.get("ok")]
+    if failed:
+        reasons = [f"{r.get('tool', '?')}:{r.get('error_type', '?')}" for r in failed]
+        return False, f"tool_failures: {', '.join(reasons)}"
+
+    try:
+        if verify.type == VerifyType.INVENTORY_HAS:
+            inv = fetch_bot_inventory()
+            item = verify.item.lower()
+            count = 0
+            for key, val in inv.items():
+                if isinstance(key, str) and key.lower() == item:
+                    count += int(val) if isinstance(val, (int, float)) else 0
+            categories = inv.get("categories", {})
+            if isinstance(categories, dict):
+                for cat in categories.values():
+                    if isinstance(cat, dict):
+                        for citem, ccount in cat.items():
+                            if citem.lower() == item:
+                                count += int(ccount) if isinstance(ccount, (int, float)) else 0
+            passed = count >= verify.count
+            return passed, f"inventory_has({item}): {count} >= {verify.count} → {'PASS' if passed else 'FAIL'}"
+
+        elif verify.type == VerifyType.POSITION_REACHED:
+            status = fetch_bot_status()
+            pos = status.get("position", {})
+            if not pos:
+                return False, "no_position_data"
+            dist = ((pos.get("x", 0) - verify.target_x) ** 2 + (pos.get("z", 0) - verify.target_z) ** 2) ** 0.5
+            passed = dist <= verify.max_distance
+            return passed, f"position_reached: dist={dist:.1f} ≤ {verify.max_distance} → {'PASS' if passed else 'FAIL'}"
+
+        elif verify.type == VerifyType.AREA_CLEAR:
+            nearby = fetch_bot_nearby()
+            blocks = nearby.get("blocks", nearby.get("nearby_blocks", []))
+            if not blocks:
+                return False, "no_nearby_blocks_data"
+            blocks_above = sum(1 for b in blocks
+                             if verify.x1 <= b.get("x", 0) <= verify.x2
+                             and verify.z1 <= b.get("z", 0) <= verify.z2
+                             and b.get("y", 0) > verify.y)
+            passed = blocks_above <= verify.max_blocks_above
+            return passed, f"area_clear: {blocks_above} blocks above ≤ {verify.max_blocks_above} → {'PASS' if passed else 'FAIL'}"
+
+        elif verify.type == VerifyType.ENTITY_NEARBY:
+            nearby = fetch_bot_nearby()
+            entities = nearby.get("entities", nearby.get("nearby_entities", []))
+            for e in entities:
+                etype = (e.get("type") or e.get("name", "")).lower()
+                if verify.entity_type.lower() in etype:
+                    return True, f"entity_nearby({verify.entity_type}): found"
+            return False, f"entity_nearby({verify.entity_type}): not found"
+
+        elif verify.type == VerifyType.BLOCK_PLACED:
+            nearby = fetch_bot_nearby()
+            blocks = nearby.get("blocks", nearby.get("nearby_blocks", []))
+            for b in blocks:
+                if (b.get("x") == verify.block_x and b.get("y") == verify.block_y
+                        and b.get("z") == verify.block_z):
+                    bname = (b.get("name") or "").lower()
+                    if verify.block_material:
+                        material_ok = verify.block_material.lower() in bname
+                        return material_ok, f"block_placed: found={bname} match={material_ok}"
+                    return True, f"block_placed: found={bname}"
+            return False, f"block_placed({verify.block_x},{verify.block_y},{verify.block_z}): not found"
+
+        else:
+            return False, f"unknown_verify_type: {verify.type}"
+
+    except Exception as e:
+        return False, f"verify_exception: {e}"
+
+
+def wake_steve(reason: str, step_id: int | None = None, detail: str = "") -> bool:
+    """Wake Steve (MiniMax) via the bot server."""
+    payload = {"type": "wake_up", "reason": reason, "step_id": step_id, "detail": detail}
+    try:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{MC_API_URL}/agent/wake",
+            data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status < 300
+    except Exception as e:
+        _log_event("wake_steve_failed", reason=reason, error=str(e))
+        return False
+
+
+def _build_body_session(plan: Plan, step, embodied_result: dict,
+                        passed: bool, reason: str, action: str) -> dict:
+    """Build structured body session summary for gateway context injection."""
+    execution_results = embodied_result.get("execution_results", [])
+    tool_count = len(execution_results)
+    tools_ok = sum(1 for r in execution_results if r.get("ok"))
+    tools_failed = tool_count - tools_ok
+
+    tools_summary = ", ".join(
+        f"{r.get('tool', '?')}: {'ok' if r.get('ok') else r.get('error_type', 'fail')}"
+        for r in execution_results[:8]
+    )
+
+    return {
+        "type": "body_session",
+        "plan_goal": plan.goal,
+        "plan_state": plan.state.value,
+        "plan_progress": f"{plan.current_step}/{len(plan.steps)}",
+        "step_id": step.id if step else None,
+        "step_intent": (step.intent[:200] + "…") if step and len(step.intent) > 200 else (step.intent if step else None),
+        "step_retries": f"{step.retries}/{step.max_retries}" if step else None,
+        "gemma_ok": embodied_result.get("ok"),
+        "gemma_tool_calls": tool_count,
+        "gemma_tools_succeeded": tools_ok,
+        "gemma_tools_failed": tools_failed,
+        "execution_summary": tools_summary or "(no tool calls)",
+        "gemma_elapsed_s": embodied_result.get("elapsed_seconds"),
+        "verify_passed": passed,
+        "verify_reason": reason,
+        "action": action,
+    }
+
+
+def process_plan_tick(plan: Plan, now: float) -> tuple[Plan, dict]:
     """
-    if profile_dir is None:
-        if not profile_name:
-            raise ValueError("Either profile_name or profile_dir must be provided")
-        from hermes_cli.profiles import get_profile_dir, profile_exists
-        if not profile_exists(profile_name):
-            raise ValueError(f"Profile '{profile_name}' does not exist")
-        profile_dir = get_profile_dir(profile_name)
-    else:
-        profile_dir = Path(profile_dir).resolve()
-        if not profile_dir.is_dir():
-            raise ValueError(f"Profile directory does not exist: {profile_dir}")
+    Execute one tick of the autonomous plan execution loop.
+    Returns (updated_plan, body_session_dict).
+    """
+    empty_session = {"type": "body_session", "plan_state": plan.state.value, "action": "noop"}
 
-    config_path = profile_dir / "config.yaml"
+    if plan.state == PlanState.IDLE:
+        _log_event("plan_start", goal=plan.goal, steps=len(plan.steps))
+        plan.state = PlanState.EXECUTING
+        plan.started_at_ts = now
+        plan.last_advance_ts = now
+        save_plan(plan)
+        wake_steve("plan_started", detail=f"Executing plan: {plan.goal} ({len(plan.steps)} steps)")
+        return plan, {"type": "body_session", "plan_goal": plan.goal,
+                      "plan_state": "executing", "plan_progress": f"0/{len(plan.steps)}",
+                      "action": "plan_started"}
 
-    # Load profile .env so credentials (MINIMAX_API_KEY, etc.) are available.
-    # Only set vars that are NOT already in os.environ — the global ~/.hermes/.env
-    # is loaded first by run_agent.py and should take precedence. Also strip
-    # inline comments (e.g. KEY=val  # comment) so values stay clean.
-    env_path = profile_dir / ".env"
-    if env_path.exists():
-        for line in env_path.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" in line:
-                key, value = line.split("=", 1)
-                key = key.strip()
-                value = value.strip().strip('"').strip("'")
-                # Strip inline comments: everything after first unquoted " #"
-                in_quote = None
-                comment_idx = None
-                for i, ch in enumerate(value):
-                    if ch in ('"', "'"):
-                        if in_quote == ch:
-                            in_quote = None
-                        elif in_quote is None:
-                            in_quote = ch
-                    elif ch == "#" and in_quote is None and i > 0 and value[i - 1] == " ":
-                        comment_idx = i - 1
-                        break
-                if comment_idx is not None:
-                    value = value[:comment_idx].rstrip()
-                if key and key not in os.environ:
-                    os.environ[key] = value
-                    print(f"[loop] Loaded env: {key}")
+    if plan.state in (PlanState.COMPLETED, PlanState.ESCALATED):
+        return plan, empty_session
 
-    config = {}
-    if config_path.exists():
-        import yaml
-        config = yaml.safe_load(config_path.read_text()) or {}
+    if plan.state == PlanState.BLOCKED:
+        if plan.timed_out(now):
+            _log_event("plan_timeout", goal=plan.goal, state="blocked")
+            wake_steve("plan_timeout", detail=f"No advance in {plan.hard_timeout_s}s")
+            plan.state = PlanState.ESCALATED
+            save_plan(plan)
+            return plan, {"type": "body_session", "plan_state": "escalated",
+                          "action": "plan_timeout_escalated"}
+        return plan, empty_session
 
-    # Load .env into os.environ so API keys are available
-    env_path = profile_dir / ".env"
-    if env_path.exists():
-        from dotenv import load_dotenv
-        load_dotenv(dotenv_path=str(env_path))
+    if plan.state != PlanState.EXECUTING:
+        return plan, empty_session
 
-    return config, profile_dir
+    if plan.done:
+        _log_event("plan_complete", goal=plan.goal, steps=len(plan.steps))
+        plan.state = PlanState.COMPLETED
+        save_plan(plan)
+        wake_steve("plan_complete", detail=f"Goal '{plan.goal}' completed")
+        return plan, {"type": "body_session", "plan_state": "completed",
+                      "plan_goal": plan.goal, "action": "plan_complete"}
+
+    if plan.timed_out(now):
+        _log_event("plan_timeout", goal=plan.goal, state="executing")
+        wake_steve("plan_timeout", detail=f"No advance in {plan.hard_timeout_s}s")
+        plan.state = PlanState.ESCALATED
+        save_plan(plan)
+        return plan, {"type": "body_session", "plan_state": "escalated",
+                      "action": "plan_timeout_escalated"}
+
+    step = plan.current
+    if step is None:
+        plan.state = PlanState.BLOCKED
+        save_plan(plan)
+        return plan, empty_session
+
+    _log_event("step_start", step_id=step.id, intent=step.intent[:120],
+               retry=step.retries, max_retries=step.max_retries)
+
+    embodied_result = call_embodied(step.intent)
+
+    danger = _check_danger(embodied_result)
+    if danger is not None:
+        _log_event("danger_detected", step_id=step.id, danger=danger.value, is_critical=danger.is_critical)
+        if danger.is_critical:
+            plan.state = PlanState.ESCALATED
+            save_plan(plan)
+            wake_steve("danger_critical", step_id=step.id, detail=f"Danger: {danger.value}")
+            return plan, _build_body_session(plan, step, embodied_result, False,
+                                             f"danger: {danger.value}", "escalated_critical")
+        wake_steve("danger_detected", step_id=step.id, detail=f"Danger: {danger.value} (non-critical)")
+
+    passed, reason = verify_step(step, embodied_result)
+    _log_event("step_verify", step_id=step.id, passed=passed, reason=reason)
+
+    if passed:
+        plan.current_step += 1
+        plan.last_advance_ts = now
+        step.retries = 0
+        _log_event("step_advance", step_id=step.id, next_step=plan.current_step)
+        if plan.done:
+            plan.state = PlanState.COMPLETED
+            save_plan(plan)
+            wake_steve("plan_complete", detail=f"Goal '{plan.goal}' completed")
+            return plan, _build_body_session(plan, step, embodied_result, True,
+                                             reason, "plan_complete")
+        save_plan(plan)
+        return plan, _build_body_session(plan, step, embodied_result, True,
+                                         reason, "step_advanced")
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # Recovery layer — two-tier: deterministic synthesis first, then model
+    # recovery via previous_error (Mariano's canonical design).
+    # ═══════════════════════════════════════════════════════════════════════
+    if not passed and step.retries < step.max_retries - 1:
+        # Tier 2a: deterministic candidate synthesis (Fede's evidence:
+        # model is good at SELECTION but bad at SEARCH for place_block).
+        try:
+            status = fetch_bot_status()
+            nearby = fetch_bot_nearby()
+            inv = fetch_bot_inventory()
+            pos = status.get("position", {})
+            bot_xyz = (int(pos.get("x", 0)), int(pos.get("y", 0)), int(pos.get("z", 0)))
+            substitute_intent = maybe_synthesize_substitute(
+                step, embodied_result,
+                bot_position=bot_xyz,
+                nearby_blocks=nearby.get("blocks", nearby.get("nearby_blocks", [])),
+                inventory=inv,
+            )
+            if substitute_intent:
+                _log_event("substitute_synthesised", step_id=step.id,
+                           original_intent=step.intent[:120],
+                           new_intent=substitute_intent[:120])
+                embodied_result = call_embodied(substitute_intent)
+                passed, reason = verify_step(step, embodied_result)
+                _log_event("substitute_verify", step_id=step.id, passed=passed, reason=reason)
+        except Exception as e:
+            _log_event("substitute_synthesis_failed", step_id=step.id, error=str(e))
+
+    if not passed and step.retries < step.max_retries - 1:
+        # Tier 2b: canonical model recovery via previous_error.
+        # Gemma-Andy was trained to replan when previous_error is populated.
+        exec_results = embodied_result.get("execution_results", [])
+        failed = next((r for r in exec_results if not r.get("ok")), None)
+        if failed:
+            previous_error = {
+                "tool": failed.get("tool", "unknown"),
+                "error_type": failed.get("error_type", "other"),
+                "details": failed.get("details", failed.get("error", "unknown")),
+            }
+            _log_event("previous_error_retry", step_id=step.id, previous_error=previous_error)
+            embodied_result = call_embodied(step.intent, previous_error=previous_error)
+            passed, reason = verify_step(step, embodied_result)
+            _log_event("previous_error_verify", step_id=step.id, passed=passed, reason=reason)
+
+    step.retries += 1
+    if step.exhausted:
+        _log_event("step_exhausted", step_id=step.id, retries=step.retries)
+        plan.state = PlanState.BLOCKED
+        save_plan(plan)
+        wake_steve("step_failed", step_id=step.id, detail=f"Step {step.id} exhausted: {reason}")
+        return plan, _build_body_session(plan, step, embodied_result, False,
+                                         reason, "step_exhausted")
+
+    _log_event("step_retry", step_id=step.id, retries=step.retries,
+               backoff=step.next_backoff_seconds, reason=reason)
+    plan.last_advance_ts = now
+    save_plan(plan)
+    return plan, _build_body_session(plan, step, embodied_result, False,
+                                     reason, "retry")
 
 
-def build_system_prompt(profile_dir: Path) -> str:
-    """Build system prompt from SOUL.md and other context files."""
-    parts = []
-
-    soul = profile_dir / "SOUL.md"
-    if soul.exists():
-        parts.append(soul.read_text())
-
-    for name in ("AGENTS.md", ".cursorrules"):
-        f = profile_dir / name
-        if f.exists():
-            parts.append(f.read_text())
-
-    return "\n\n".join(parts) if parts else None
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# WebSocket chat trigger
-# ═══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════
+# WebSocket listener (activity tracking only)
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
 
 chat_event = threading.Event()
-pending_messages = []
-message_lock = threading.Lock()
 last_chat_time = int(time.time() * 1000)
+message_lock = threading.Lock()
 ws_connected = threading.Event()
 turn_in_progress = threading.Event()
-current_agent = None
-next_turn_time = None
-countdown_lock = threading.Lock()
 cancel_event = threading.Event()
 
-# ── Standby mode ───────────────────────────────────────────────────────────────
-# When standby is enabled, the bot stays connected to Minecraft but skips
-# autonomous turns (heartbeat). It only responds to player chat messages.
-# Controlled via STANDBY_FILE (touched by daemoncraft.py pause/resume).
 STANDBY_FILE = os.getenv("STANDBY_FILE", "")
 
 
@@ -454,128 +541,47 @@ def _is_standby() -> bool:
 
 
 def _refresh_standby(signum=None, frame=None):
-    """SIGUSR1 handler — wakes the main loop so it re-reads the standby file immediately.
-    The control file is the source of truth; we do NOT toggle it here (daemoncraft.py manages it)."""
     if not STANDBY_FILE:
         return
     sf = Path(STANDBY_FILE)
     state = "ON" if sf.exists() else "OFF"
-    print(f"[loop] Standby signal received — standby is {state}", flush=True)
-    # Wake the main loop so it notices the change immediately
+    print(f"[loop] Standby signal — {state}", flush=True)
     chat_event.set()
 
 
-# Wire SIGUSR1 for instant refresh
 signal.signal(signal.SIGUSR1, _refresh_standby)
 
 
-def _wire_tool_cancel_event(event) -> bool:
-    """Find the minecraft_tools module (loaded by Hermes) and wire the cancel event."""
-    for mod_name in ("tools.minecraft_tools", "minecraft_tools", "hermescraft.minecraft_tools"):
-        mod = sys.modules.get(mod_name)
-        if mod and hasattr(mod, "set_cancel_event"):
-            mod.set_cancel_event(event)
-            print(f"[loop] Wired cancel event into {mod_name}", flush=True)
-            return True
-    return False
-
-
 def _ws_on_message(ws, message):
-    global last_chat_time, pending_messages, chat_event
+    global last_chat_time, chat_event
     try:
         data = json.loads(message)
         msg_type = data.get("type")
         if msg_type == "chat":
             msgs = data.get("data", [])
-            new_msgs = [
-                m for m in msgs
-                if m.get("time", 0) > last_chat_time
-                and m.get("from", "").lower() != BOT_USERNAME
-            ]
-            if new_msgs:
-                # Classify messages: urgent (@mention from human) vs normal (everything else)
-                # Also filter: bot messages without @mention are silently dropped entirely.
-                urgent_msgs = []
-                accepted_msgs = []
-                for m in new_msgs:
-                    from_user = m.get("from", "").lower()
-                    msg_text = m.get("message", "")
-                    is_bot = from_user in KNOWN_BOTS
-                    mentions_bot = f"@{BOT_USERNAME.lower()}" in msg_text.lower()
-                    
-                    # Bots only get a response if they @mention us. Humans always get a response.
-                    if is_bot and not mentions_bot:
-                        continue  # Silently drop bot spam that doesn't mention us
-                    
-                    accepted_msgs.append(m)
-                    
-                    # Only humans can interrupt with @mention. Bots never interrupt,
-                    # even if they @mention each other.
-                    if mentions_bot and not is_bot:
-                        urgent_msgs.append(m)
-
-                with message_lock:
-                    pending_messages.extend(accepted_msgs)
-                    last_chat_time = max(m.get("time", 0) for m in new_msgs)
-                chat_event.set()
-
-                # Interrupt ONLY for urgent human @mentions
-                if urgent_msgs and turn_in_progress.is_set() and current_agent is not None:
-                    try:
-                        cancel_event.set()
-                        current_agent._interrupt_requested = True
-                        senders = ", ".join({m.get("from", "Player") for m in urgent_msgs})
-                        print(f"[ws] Urgent @mention from {senders} — interrupting to respond now", flush=True)
-                    except Exception:
-                        pass
-                elif accepted_msgs:
-                    senders = ", ".join({m.get("from", "Player") for m in accepted_msgs})
-                    print(f"[ws] Chat from {senders} queued — will respond after current action", flush=True)
-                elif new_msgs:
-                    # All messages were bot spam without @mention
-                    print(f"[ws] Ignored {len(new_msgs)} bot message(s) without @mention", flush=True)
-        elif msg_type == "blueprint_updated":
-            bp_name = data.get("data", {}).get("name", "unknown")
-            with message_lock:
-                pending_messages.append({
-                    "from": "Dashboard",
-                    "message": f"Blueprint '{bp_name}' was updated via the dashboard. Run mc_story(action='load_blueprint', name='{bp_name}') to reload the latest version.",
-                    "time": int(time.time() * 1000),
-                })
-            chat_event.set()
+            if msgs:
+                new_times = [m.get("time", 0) for m in msgs if m.get("time", 0) > last_chat_time]
+                if new_times:
+                    with message_lock:
+                        last_chat_time = max(new_times)
         elif msg_type == "quest_event":
-            event_data = data.get("data", {})
-            with message_lock:
-                pending_messages.append({
-                    "from": "QuestEngine",
-                    "message": event_data.get("message", "A quest event occurred."),
-                    "time": int(time.time() * 1000),
-                })
             chat_event.set()
-            # Quest events can still interrupt (they are system-generated, not chat)
-            if turn_in_progress.is_set() and current_agent is not None:
-                try:
-                    cancel_event.set()
-                    current_agent._interrupt_requested = True
-                    print("[ws] Quest event arrived during turn — interrupting to respond now", flush=True)
-                except Exception:
-                    pass
-        elif msg_type == "status":
-            pass
-        else:
-            pass
+        elif msg_type == "interrupt":
+            chat_event.set()
+        elif msg_type == "heartbeat_context":
+            pass  # Echo from our own broadcast, ignore
     except Exception as e:
         print(f"[ws] Error: {e}", flush=True)
 
 
 def _ws_on_open(ws):
     ws_connected.set()
-    print("[ws] Connected to bot WebSocket", flush=True)
+    print("[ws] Connected", flush=True)
 
 
 def _ws_on_close(ws, close_status_code, close_msg):
     ws_connected.clear()
-    print(f"[ws] Disconnected: {close_status_code} {close_msg}", flush=True)
+    print(f"[ws] Disconnected: {close_status_code}", flush=True)
 
 
 def _ws_listener():
@@ -591,7 +597,7 @@ def _ws_listener():
             )
             ws.run_forever(ping_interval=30, ping_timeout=10)
         except Exception as e:
-            print(f"[ws] Connection error: {e}. Retrying in 5s...", flush=True)
+            print(f"[ws] Error: {e}. Retrying in 5s...", flush=True)
         ws_connected.clear()
         time.sleep(5)
 
@@ -602,59 +608,14 @@ def start_ws_listener():
     ws_connected.wait(timeout=5)
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Countdown timer
-# ═══════════════════════════════════════════════════════════════════════════════
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
+# Quest Engine (unchanged)
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
 
-def _countdown_timer(interval: int):
-    print("[loop] Countdown timer started", flush=True)
-    while True:
-        try:
-            time.sleep(5)
-            with countdown_lock:
-                target = next_turn_time
-            in_progress = turn_in_progress.is_set()
-            if target is None:
-                if in_progress:
-                    send_heartbeat(next_turn_in=None, turn_in_progress=True)
-                else:
-                    send_heartbeat(next_turn_in=None, turn_in_progress=False)
-                continue
-            remaining = target - time.time()
-            if remaining > 0 and not in_progress:
-                print(f"[loop] Next turn in {int(remaining)}s...", flush=True)
-                send_heartbeat(next_turn_in=remaining, turn_in_progress=False)
-            elif in_progress:
-                send_heartbeat(next_turn_in=None, turn_in_progress=True)
-            else:
-                print("[loop] Turn starting now...", flush=True)
-                send_heartbeat(next_turn_in=0, turn_in_progress=False)
-        except Exception as e:
-            print(f"[loop] Countdown thread error: {e}", flush=True)
-            time.sleep(5)
-
-
-def start_countdown(interval: int):
-    t = threading.Thread(target=_countdown_timer, args=(interval,), daemon=True)
-    t.start()
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# QuestEngine — background sensor polling + auto phase advancement
-# ═══════════════════════════════════════════════════════════════════════════════
-
-QUEST_ENGINE_INTERVAL = 1  # seconds between polls
+QUEST_ENGINE_INTERVAL = 1
 
 
 def _quest_engine_loop():
-    """Background thread that polls sensors and auto-advances quest phases.
-
-    Flow:
-      1. Read story.json → get active blueprint + current phase
-      2. Read blueprint JSON → find current phase + next phase
-      3. Evaluate next phase's trigger condition
-      4. If triggered: advance phase in story.json + notify Pamplinas via /quest/notify
-    """
     import time as _time
     import urllib.request
     from pathlib import Path
@@ -667,14 +628,13 @@ def _quest_engine_loop():
             return {}
 
     def load_blueprint(name):
-        bp_path = Path("/Users/altermundi/Documents/AlterMundi/DaemonCraft/agents/blueprints") / name
+        bp_path = Path.home() / "Projects" / "DaemonCraft" / "agents" / "blueprints" / name
         try:
             return json.loads(bp_path.read_text())
         except Exception:
             return None
 
     def read_scoreboard(objective, player="@a"):
-        """Read scoreboard via RCON. If player is '@a', query all online players and return max score."""
         import re
         import subprocess
 
@@ -693,14 +653,11 @@ def _quest_engine_loop():
         try:
             if player != "@a":
                 return _get_score(player)
-
-            # Get online players from /list
             result = subprocess.run(
                 ["docker", "exec", "--user", "1000", "daemoncraft-minecraft", "rcon-cli", "list"],
                 capture_output=True, text=True, timeout=3
             )
             list_output = result.stdout.strip()
-            # Parse: "There are N of a max of M players online: player1, player2"
             match = re.search(r"online:\s*(.+)$", list_output)
             if not match:
                 return 0
@@ -711,7 +668,6 @@ def _quest_engine_loop():
             return 0
 
     def execute_poll_command(sensor_name, story):
-        """Execute poll_command for a dummy sensor before reading its score."""
         sensors = story.get("active_sensors", [])
         sensor = next((s for s in sensors if s.get("name") == sensor_name), None)
         if not sensor:
@@ -746,8 +702,8 @@ def _quest_engine_loop():
                 method="POST",
             )
             urllib.request.urlopen(req, timeout=3)
-        except Exception as e:
-            print(f"[quest_engine] Notify failed: {e}", flush=True)
+        except Exception:
+            pass
 
     def advance_phase_in_story(new_phase, story_path):
         try:
@@ -762,7 +718,7 @@ def _quest_engine_loop():
         except Exception:
             return None
 
-    print("[quest_engine] Background thread started", flush=True)
+    print("[quest_engine] Started", flush=True)
 
     while True:
         _time.sleep(QUEST_ENGINE_INTERVAL)
@@ -784,7 +740,6 @@ def _quest_engine_loop():
             if not phases:
                 continue
 
-            # Find current phase index
             current_idx = None
             for i, ph in enumerate(phases):
                 if ph.get("name") == current_phase:
@@ -792,9 +747,8 @@ def _quest_engine_loop():
                     break
 
             if current_idx is None or current_idx >= len(phases) - 1:
-                continue  # Last phase or not found
+                continue
 
-            # Evaluate next phase trigger
             next_ph = phases[current_idx + 1]
             trigger = next_ph.get("trigger", {})
             if not trigger:
@@ -839,14 +793,10 @@ def _quest_engine_loop():
                 if old_phase:
                     msg = (
                         f"Phase transition: '{old_phase}' -> '{next_phase_name}'. "
-                        f"Reason: {reason}. "
-                        f"Please narrate this transition to the players."
+                        f"Reason: {reason}."
                     )
                     send_quest_notify(msg, "phase_transition", old_phase, next_phase_name)
-                    print(
-                        f"[quest_engine] Advanced: {old_phase} -> {next_phase_name} ({reason})",
-                        flush=True,
-                    )
+                    print(f"[quest_engine] Advanced: {old_phase} -> {next_phase_name} ({reason})", flush=True)
 
         except Exception as e:
             print(f"[quest_engine] Error: {e}", flush=True)
@@ -856,38 +806,28 @@ def start_quest_engine():
     t = threading.Thread(target=_quest_engine_loop, daemon=True)
     t.start()
 
-# ═══════════════════════════════════════════════════════════════════════════════════════════════
-# Daemon Guardian — keep Pamplinas in creative + invulnerable
-# ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-DAEMON_GUARDIAN_INTERVAL = 5  # seconds
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
+# Daemon Guardian (unchanged)
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
+
+DAEMON_GUARDIAN_INTERVAL = 5
 _GODMODE_FILE = Path.home() / ".local" / "share" / "daemoncraft" / "rolemaster" / "godmode"
 
 
 def _daemon_guardian_loop():
-    """Background thread that keeps the bot in creative mode and invulnerable.
-
-    Pamplinas is a Daemon — he does not walk, he does not drown, he does not die.
-    If the server, a plugin, or a bug switches him to survival, this guardian
-    immediately switches him back.
-
-    Respects the godmode state file:
-      - "on"  (default) → guardian is active
-      - "off" → guardian sleeps, allowing manual survival/testing
-    """
     import time as _time
     import urllib.request
 
-    print("[daemon_guardian] Background thread started", flush=True)
+    print("[daemon_guardian] Started", flush=True)
 
     def _godmode_enabled() -> bool:
         try:
             return _GODMODE_FILE.read_text().strip().lower() != "off"
         except Exception:
-            return True  # default ON
+            return True
 
     def _bot_command(cmd: str) -> str:
-        """Execute a command as the bot and return the server response."""
         try:
             payload = json.dumps({"command": cmd}).encode("utf-8")
             req = urllib.request.Request(
@@ -903,7 +843,6 @@ def _daemon_guardian_loop():
             return ""
 
     def _get_bot_gamemode() -> str:
-        """Query the bot's current gamemode via the bot API."""
         try:
             with urllib.request.urlopen(f"{MC_API_URL}/bot/gamemode", timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -912,7 +851,6 @@ def _daemon_guardian_loop():
             return "unknown"
 
     def _get_bot_effects() -> dict:
-        """Query the bot's active effects via the bot API."""
         try:
             with urllib.request.urlopen(f"{MC_API_URL}/bot/effects", timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -921,11 +859,9 @@ def _daemon_guardian_loop():
             return {}
 
     def _check_gamemode() -> bool:
-        """Returns True if already in creative mode."""
         return _get_bot_gamemode().lower() == "creative"
 
     def _check_effects() -> dict:
-        """Returns which guardian effects are currently active."""
         effects = _get_bot_effects()
         return {
             "resistance": any("resistance" in k.lower() for k in effects),
@@ -933,14 +869,18 @@ def _daemon_guardian_loop():
             "water_breathing": any("water" in k.lower() and "breathing" in k.lower() for k in effects),
         }
 
+    _last_applied = {"resistance": 0, "fire_resistance": 0, "water_breathing": 0, "gamemode": 0}
+    _EFFECT_COOLDOWN = 60
+
     while True:
         _time.sleep(DAEMON_GUARDIAN_INTERVAL)
         try:
             if not _godmode_enabled():
                 continue
 
-            # Enforce creative mode ONLY if not already creative
-            if not _check_gamemode():
+            now = _time.time()
+
+            if not _check_gamemode() and now - _last_applied["gamemode"] > _EFFECT_COOLDOWN:
                 payload = json.dumps({"message": f"/gamemode creative {BOT_USERNAME}"}).encode("utf-8")
                 req = urllib.request.Request(
                     f"{MC_API_URL}/chat/send",
@@ -949,11 +889,11 @@ def _daemon_guardian_loop():
                     method="POST",
                 )
                 urllib.request.urlopen(req, timeout=3)
+                _last_applied["gamemode"] = now
                 print("[daemon_guardian] Restored creative mode", flush=True)
 
-            # Check which effects are missing, apply only those
             effects = _check_effects()
-            if not effects["resistance"]:
+            if not effects["resistance"] and now - _last_applied["resistance"] > _EFFECT_COOLDOWN:
                 payload = json.dumps({
                     "message": f"/effect give {BOT_USERNAME} minecraft:resistance 999999 255 true"
                 }).encode("utf-8")
@@ -964,9 +904,10 @@ def _daemon_guardian_loop():
                     method="POST",
                 )
                 urllib.request.urlopen(req, timeout=3)
+                _last_applied["resistance"] = now
                 print("[daemon_guardian] Applied resistance", flush=True)
 
-            if not effects["fire_resistance"]:
+            if not effects["fire_resistance"] and now - _last_applied["fire_resistance"] > _EFFECT_COOLDOWN:
                 payload = json.dumps({
                     "message": f"/effect give {BOT_USERNAME} minecraft:fire_resistance 999999 0 true"
                 }).encode("utf-8")
@@ -977,9 +918,10 @@ def _daemon_guardian_loop():
                     method="POST",
                 )
                 urllib.request.urlopen(req, timeout=3)
+                _last_applied["fire_resistance"] = now
                 print("[daemon_guardian] Applied fire_resistance", flush=True)
 
-            if not effects["water_breathing"]:
+            if not effects["water_breathing"] and now - _last_applied["water_breathing"] > _EFFECT_COOLDOWN:
                 payload = json.dumps({
                     "message": f"/effect give {BOT_USERNAME} minecraft:water_breathing 999999 0 true"
                 }).encode("utf-8")
@@ -990,6 +932,7 @@ def _daemon_guardian_loop():
                     method="POST",
                 )
                 urllib.request.urlopen(req, timeout=3)
+                _last_applied["water_breathing"] = now
                 print("[daemon_guardian] Applied water_breathing", flush=True)
 
         except Exception:
@@ -1001,387 +944,118 @@ def start_daemon_guardian():
     t.start()
 
 
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
+# Main loop — plan-driven execution + idle heartbeat
+# ═════════════════════════════════════════════════════════════════════════════════════════════════════════
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Main loop
-# ═══════════════════════════════════════════════════════════════════════════════
+_IDLE_HEARTBEAT_COUNT = 0
+_IDLE_HEARTBEAT_EVERY = 4  # ~28s at 7s interval
 
-def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30, profile_dir: Optional[Path] = None):
-    """Run an AIAgent in a persistent event-driven loop."""
-    config, profile_dir = load_profile_config(profile_name, profile_dir)
 
-    model_cfg = config.get("model", {})
-    if isinstance(model_cfg, dict):
-        model = model_cfg.get("default", "")
-    else:
-        model = str(model_cfg)
-
-    provider = None
-    base_url = None
-    providers = config.get("providers", {})
-    if providers and isinstance(providers, dict):
-        first_key = next(iter(providers))
-        pcfg = providers[first_key]
-        if isinstance(pcfg, dict):
-            provider = pcfg.get("provider") or first_key
-            base_url = pcfg.get("base_url")
-
-    toolsets = config.get("toolsets", [])
-    if not toolsets:
-        toolsets = config.get("platform_toolsets", {}).get("cli", [])
-
-    system_prompt = build_system_prompt(profile_dir)
-    mc_api_url = os.getenv("MC_API_URL", "")
-
-    print(f"[loop] Starting persistent agent: {profile_name}")
-    print(f"[loop] Model: {model}")
-    print(f"[loop] Provider: {provider}")
-    print(f"[loop] Base URL: {base_url}")
-    print(f"[loop] Toolsets: {toolsets}")
-    print(f"[loop] MC_API_URL: {mc_api_url}")
+def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 7):
+    """Run the agent loop. Plan-driven when active, heartbeat when idle."""
+    print(f"[loop] Agent loop started: {profile_name}")
     print(f"[loop] Interval: {interval}s")
-
-    # Force Anthropic Messages API for MiniMax anthropic endpoints
-    # so prompt caching and native Anthropic features work.
-    api_mode = None
-    if provider == "minimax" and base_url and base_url.rstrip("/").endswith("/anthropic"):
-        api_mode = "anthropic_messages"
-        print("[loop] Forcing api_mode=anthropic_messages for MiniMax")
-
-    # Pass API key explicitly so the agent doesn't rely on internal credential
-    # discovery that may fail for MiniMax (and other non-OpenRouter providers).
-    api_key = None
-    if provider == "minimax":
-        api_key = os.environ.get("MINIMAX_API_KEY")
-        # Fallback: read directly from workspace .env if env var is missing
-        if not api_key:
-            env_path = profile_dir / ".env"
-            if env_path.exists():
-                for line in env_path.read_text().splitlines():
-                    if line.startswith("MINIMAX_API_KEY="):
-                        api_key = line.split("=", 1)[1].strip()
-                        break
-    elif provider == "minimax-cn":
-        api_key = os.environ.get("MINIMAX_CN_API_KEY")
-        if not api_key:
-            env_path = profile_dir / ".env"
-            if env_path.exists():
-                for line in env_path.read_text().splitlines():
-                    if line.startswith("MINIMAX_CN_API_KEY="):
-                        api_key = line.split("=", 1)[1].strip()
-                        break
-    print(f"[loop] API key lookup: provider={provider}, key_exists={bool(api_key)}, key_len={len(api_key) if api_key else 0}")
-
-    agent = AIAgent(
-        model=model,
-        provider=provider,
-        base_url=base_url,
-        api_mode=api_mode,
-        api_key=api_key,
-        enabled_toolsets=toolsets,
-        ephemeral_system_prompt=system_prompt,
-        platform="cli",
-        quiet_mode=True,
-        skip_context_files=True,
-        skip_memory=False,
-        reasoning_config={"enabled": False},
-        max_iterations=80,
-    )
-
-    global current_agent
-    current_agent = agent
-
-    global next_turn_time
-
-def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30, profile_dir: Optional[Path] = None):
-    """Run an AIAgent in a persistent event-driven loop."""
-    config, profile_dir = load_profile_config(profile_name, profile_dir)
-
-    model_cfg = config.get("model", {})
-    if isinstance(model_cfg, dict):
-        model = model_cfg.get("default", "")
-    else:
-        model = str(model_cfg)
-
-    provider = None
-    base_url = None
-    providers = config.get("providers", {})
-    if providers and isinstance(providers, dict):
-        first_key = next(iter(providers))
-        pcfg = providers[first_key]
-        if isinstance(pcfg, dict):
-            provider = pcfg.get("provider") or first_key
-            base_url = pcfg.get("base_url")
-
-    toolsets = config.get("toolsets", [])
-    if not toolsets:
-        toolsets = config.get("platform_toolsets", {}).get("cli", [])
-
-    system_prompt = build_system_prompt(profile_dir)
-    mc_api_url = os.getenv("MC_API_URL", "")
-
-    print(f"[loop] Starting persistent agent: {profile_name}")
-    print(f"[loop] Model: {model}")
-    print(f"[loop] Provider: {provider}")
-    print(f"[loop] Base URL: {base_url}")
-    print(f"[loop] Toolsets: {toolsets}")
-    print(f"[loop] MC_API_URL: {mc_api_url}")
-    print(f"[loop] Interval: {interval}s")
-
-    # Pass API key explicitly for non-OpenRouter providers
-    api_key = None
-    if provider == "minimax":
-        api_key = os.environ.get("MINIMAX_API_KEY")
-        if not api_key:
-            env_path = profile_dir / ".env"
-            if env_path.exists():
-                for line in env_path.read_text().splitlines():
-                    if line.startswith("MINIMAX_API_KEY="):
-                        api_key = line.split("=", 1)[1].strip()
-                        break
-    elif provider == "minimax-cn":
-        api_key = os.environ.get("MINIMAX_CN_API_KEY")
-        if not api_key:
-            env_path = profile_dir / ".env"
-            if env_path.exists():
-                for line in env_path.read_text().splitlines():
-                    if line.startswith("MINIMAX_CN_API_KEY="):
-                        api_key = line.split("=", 1)[1].strip()
-                        break
-    print(f"[loop] API key lookup: provider={provider}, key_exists={bool(api_key)}, key_len={len(api_key) if api_key else 0}")
-
-    # Force-set API key in environment so OpenAI SDK can find it
-    if api_key:
-        os.environ["OPENAI_API_KEY"] = api_key
-        os.environ["MINIMAX_API_KEY"] = api_key
-        print(f"[loop] Set OPENAI_API_KEY and MINIMAX_API_KEY in os.environ")
-
-    agent = AIAgent(
-        model=model,
-        provider=provider,
-        base_url=base_url,
-        api_key=api_key,
-        enabled_toolsets=toolsets,
-        ephemeral_system_prompt=system_prompt,
-        platform="cli",
-        quiet_mode=True,
-        skip_context_files=True,
-        skip_memory=False,
-        reasoning_config={"enabled": False},
-        max_iterations=8,
-    )
-    print(f"[loop] AIAgent created. agent.api_key exists={bool(agent.api_key)}, len={len(agent.api_key) if agent.api_key else 0}")
-
-    global current_agent
-    current_agent = agent
-
-    global next_turn_time
-
-    conversation_history = []
-    turn_count = 0
-    _cancel_wired = False
-
-    # ── Load previous session state ──
-    prev_state = load_session_state()
-    resumed_from_state = False
-    if prev_state:
-        resumed_from_state = True
-        # Restore conversation history if available and recent
-        prev_history = prev_state.get("conversation_history", [])
-        if prev_history and len(prev_history) <= 20:
-            conversation_history = prev_history
-            print(f"[loop] Restored {len(conversation_history)} messages from previous session", flush=True)
+    print(f"[loop] MC_API_URL: {MC_API_URL}")
+    print(f"[loop] Embodied service: {EMBODIED_SERVICE_URL}")
 
     start_ws_listener()
-    start_countdown(interval)
     start_quest_engine()
-    start_daemon_guardian()
+    if os.environ.get("DAEMON_GUARDIAN") == "1":
+        start_daemon_guardian()
 
-    # Session state accumulator
-    session_state = {
-        "adventure_state": prev_state.get("adventure_state", {}) if prev_state else {},
-        "world_state": prev_state.get("world_state", {}) if prev_state else {},
-        "plan_state": prev_state.get("plan_state", {}) if prev_state else {},
-        "recent_chat": prev_state.get("recent_chat", []) if prev_state else [],
-        "last_context": prev_state.get("last_context", "") if prev_state else "",
-    }
+    turn_count = 0
 
     try:
         while True:
             turn_count += 1
-            print(f"[loop] Turn {turn_count}", flush=True)
-
-            # Wire cancel event into tools (Hermes loads modules lazily; retry until found)
-            if not _cancel_wired:
-                if _wire_tool_cancel_event(cancel_event):
-                    _cancel_wired = True
-
-            with countdown_lock:
-                next_turn_time = time.time() + interval
+            now = time.time()
 
             triggered = chat_event.wait(timeout=interval)
             chat_event.clear()
 
-            msgs = []
-            if triggered:
-                with message_lock:
-                    msgs = list(pending_messages)
-                    pending_messages.clear()
-                if msgs:
-                    senders = ", ".join({m.get("from", "Player") for m in msgs})
-                    print(f"[loop] Chat trigger from {senders}", flush=True)
-                    with countdown_lock:
-                        next_turn_time = None
-
-            is_chat_triggered = bool(msgs)
-
-            # Standby mode: skip autonomous turns, but still respond to chat
-            if _is_standby() and not is_chat_triggered:
-                print("[loop] Standby mode — skipping autonomous turn", flush=True)
-                send_heartbeat(next_turn_in=interval, turn_in_progress=False)
+            if _is_standby():
+                print("[loop] Standby — skipping turn", flush=True)
+                send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
                 continue
 
-            plan = fetch_plan()
-            plan_context = format_plan(plan)
+            # ── Try autonomous plan execution first ──
+            plan = load_plan()
+            if plan is not None and plan.state in (PlanState.IDLE, PlanState.EXECUTING, PlanState.BLOCKED):
+                global _IDLE_HEARTBEAT_COUNT
+                _IDLE_HEARTBEAT_COUNT = 0
 
-            if msgs:
-                chat_lines = "\n".join([
-                    f"- {m.get('from', 'Player')}: {m.get('message', '')}"
-                    for m in msgs
-                ])
-                prompt = (
-                    f"New chat messages — respond immediately:\n{chat_lines}\n\n"
-                    f"If this is a new task or request from the player, handle it right away. "
-                    f"Remember: if the player gives you a NEW task that replaces your current work, "
-                    f"FIRST call mc_plan(action='clear_goal') to wipe the old plan, "
-                    f"THEN create a new plan with mc_plan(action='set_goal', ...)."
-                )
-                # Accumulate chat messages for session state
-                session_state["recent_chat"].extend(msgs)
-                session_state["recent_chat"] = session_state["recent_chat"][-20:]  # Keep last 20
-            elif turn_count == 1:
-                if resumed_from_state:
-                    prompt = build_resume_prompt(prev_state)
-                else:
-                    prompt = initial_prompt
-            else:
-                prompt = (
-                    "Continue your current activity. Check your status, surroundings, "
-                    "and any pending commands. Act as your character would."
-                )
+                turn_in_progress.set()
+                send_agent_heartbeat(next_turn_in=None, turn_in_progress=True)
 
-            if plan_context:
-                prompt = f"{plan_context}\n\n{prompt}"
+                try:
+                    plan, body_session = process_plan_tick(plan, now)
+                except Exception as e:
+                    print(f"[loop] Plan tick error: {e}", flush=True)
+                    body_session = {"type": "body_session", "action": "tick_error", "error": str(e)}
+                finally:
+                    turn_in_progress.clear()
+                    send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
 
-            turn_log = {
-                "turn": turn_count,
-                "time": int(time.time() * 1000),
-                "prompt": prompt,
-                "response": "",
-                "tool_calls": [],
-                "error": None,
-            }
+                # Inject body session context into gateway so Steve
+                # has full awareness of what the body did when woken.
+                # Never mentioned in chat — internal context only.
+                if body_session:
+                    send_heartbeat_context({}, {}, {}, {}, [], body_session=body_session)
 
-            agent._interrupt_requested = False
-            cancel_event.clear()
-            turn_in_progress.set()
-            send_heartbeat(next_turn_in=None, turn_in_progress=True)
-            try:
-                result = agent.run_conversation(
-                    user_message=prompt,
-                    conversation_history=conversation_history,
-                )
+                # Apply backoff if current step is retrying
+                if (plan.state == PlanState.EXECUTING and plan.current
+                        and plan.current.retries > 0):
+                    backoff = plan.current.next_backoff_seconds
+                    if backoff > 0:
+                        print(f"[loop] Backoff {backoff:.1f}s for step {plan.current.id}", flush=True)
+                        time.sleep(backoff)
 
-                conversation_history = result.get("messages", [])
-                conversation_history = _safe_trim_history(conversation_history, max_msgs=20)
+                continue
 
-                response = result.get("final_response", "")
-                turn_log["response"] = response
+            # ── No plan (or completed/escalated) — idle heartbeat ──
+            _IDLE_HEARTBEAT_COUNT += 1
+            if _IDLE_HEARTBEAT_COUNT >= _IDLE_HEARTBEAT_EVERY:
+                _IDLE_HEARTBEAT_COUNT = 0
+                print(f"[loop] Turn {turn_count} — idle heartbeat...", flush=True)
+                turn_in_progress.set()
+                send_agent_heartbeat(next_turn_in=None, turn_in_progress=True)
 
-                is_budget_error = (
-                    "maximum iterations" in (response or "")
-                    or "couldn't summarize" in (response or "")
-                    or "tool_call_id" in (response or "")
-                )
+                try:
+                    status = fetch_bot_status()
+                    nearby = fetch_bot_nearby()
+                    inventory = fetch_bot_inventory()
+                    bot_plan = fetch_plan()
 
-                mc_chat_used = False
-                for msg in conversation_history:
-                    if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                        for tc in msg["tool_calls"]:
-                            name = tc.get("function", {}).get("name", "")
-                            turn_log["tool_calls"].append({
-                                "name": name,
-                                "args": tc.get("function", {}).get("arguments", ""),
-                            })
-                            if name == "mc_chat":
-                                mc_chat_used = True
+                    events = []
+                    if triggered:
+                        events.append("Chat or quest activity detected")
 
-                if is_budget_error:
-                    print("[loop] Budget exhausted — tools executed but summary failed. Will retry next turn.", flush=True)
-                    conversation_history = []
-                elif response and (is_chat_triggered or os.getenv("MC_ALWAYS_CHAT", "").lower() in ("1", "true", "yes")):
-                    # If the agent used mc_chat this turn, it already spoke — don't duplicate.
-                    # Otherwise, the final_response IS the chat output.
-                    chat_msg = response.strip()
-                    if (
-                        chat_msg
-                        and not chat_msg.startswith("Operation interrupted")
-                        and not mc_chat_used
-                    ):
-                        _post_chat(chat_msg)
+                    ok = send_heartbeat_context(status, nearby, inventory, bot_plan, events)
+                    if ok:
+                        print(f"[loop] Idle heartbeat sent", flush=True)
+                        _emit_metric("heartbeat", triggered=bool(triggered))
+                    else:
+                        print("[loop] Idle heartbeat send failed", flush=True)
 
-                if response and not is_budget_error:
-                    print(f"[loop] Response: {response[:200]}", flush=True)
-                    
-                    # ── Save session state ──
-                    try:
-                        state_updates = extract_state_from_response(response, turn_log["tool_calls"])
-                        # Merge updates into session_state
-                        for key, val in state_updates.items():
-                            if isinstance(val, dict) and isinstance(session_state.get(key), dict):
-                                session_state[key].update(val)
-                            else:
-                                session_state[key] = val
-                        
-                        # Update plan state from current plan
-                        current_plan = fetch_plan()
-                        if current_plan and current_plan.get("goal"):
-                            session_state["plan_state"] = current_plan
-                        
-                        # Update context
-                        session_state["last_context"] = response[:2000]  # Keep last 2000 chars
-                        session_state["conversation_history"] = conversation_history
-                        
-                        save_session_state(session_state)
-                    except Exception as e:
-                        print(f"[loop] Failed to save session state: {e}", flush=True)
-
-            except Exception as e:
-                turn_log["error"] = str(e)
-                print(f"[loop] Error during turn: {e}", flush=True)
-            finally:
-                turn_in_progress.clear()
-                send_heartbeat(next_turn_in=None, turn_in_progress=False)
-
-            log_agent_turn(turn_log)
+                except Exception as e:
+                    print(f"[loop] Idle heartbeat error: {e}", flush=True)
+                finally:
+                    turn_in_progress.clear()
+                    send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
 
     except KeyboardInterrupt:
         print("[loop] Interrupted. Exiting.")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Hermes-native persistent agent loop")
-    parser.add_argument("--profile", help="Hermes profile name (legacy)")
-    parser.add_argument("--profile-dir", dest="profile_dir", help="Direct path to profile directory (workspace mode)")
-    parser.add_argument("--prompt", default="Begin.", help="Initial prompt")
-    parser.add_argument("--interval", type=int, default=30, help="Seconds between idle turns")
+    parser = argparse.ArgumentParser(description="DaemonCraft heartbeat injector")
+    parser.add_argument("--profile", default="", help="Agent name (for logging)")
+    parser.add_argument("--prompt", default="Begin.", help="Unused legacy arg")
+    parser.add_argument("--interval", type=int, default=30, help="Seconds between heartbeats")
     args = parser.parse_args()
 
-    if not args.profile and not args.profile_dir:
-        parser.error("Either --profile or --profile-dir is required")
-
-    profile_dir = Path(args.profile_dir) if args.profile_dir else None
-    run_agent_loop(args.profile or "", args.prompt, args.interval, profile_dir)
+    run_agent_loop(args.profile, args.prompt, args.interval)
 
 
 if __name__ == "__main__":
