@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/Users/altermundi/.hermes/hermes-agent/venv/bin/python3
 """
 DaemonCraft — Generic Cast Launcher for Minecraft Agent Modes
 
@@ -31,6 +31,9 @@ import time
 from pathlib import Path
 from typing import Optional
 
+# Import workspace bootstrap so daemoncraft.py can ensure structure before profile setup
+from workspace import bootstrap_agent_workspace, get_agent_workspace_dir
+
 # ── Paths ────────────────────────────────────────────────────────────────────
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
@@ -47,6 +50,11 @@ DEFAULT_MC_PORT = 25565
 BASE_PROFILE_NAME = "daemoncraft-base"
 BASE_SOUL_FILE = AGENTS_DIR / "SOUL-base.md"
 BODY_FILE = AGENTS_DIR / "prompts" / "BODY.md"
+
+# get_agent_workspace_dir is now imported from workspace.py; kept here for
+# backward compatibility in case external callers reference it.
+# def get_agent_workspace_dir(name: str) -> Path:
+#     return AGENT_WORKSPACE_ROOT / name.lower().replace(" ", "-") / "hermes-home"
 
 
 def _get_all_known_bots() -> str:
@@ -208,30 +216,34 @@ def setup_agent_profile(
     agent: dict,
     soul_file: Optional[Path] = None,
 ) -> Path:
-    """Create or update a Hermes profile for an agent."""
+    """Create or update a Hermes profile for an agent in its workspace."""
     name = agent["name"]
     template = agent.get("template", name.lower())
     port = agent["port"]
     model = agent.get("model")
-    profile_name = name.lower().replace(" ", "-")
 
-    # Import hermes internals
-    hermes_agent_dir = Path.home() / ".hermes" / "hermes-agent"
-    if str(hermes_agent_dir) not in sys.path:
-        sys.path.insert(0, str(hermes_agent_dir))
+    # Ensure the workspace skeleton exists (symlinks, plugins, DB, etc.)
+    profile_dir = bootstrap_agent_workspace(name)
 
-    from hermes_cli.profiles import create_profile, get_profile_dir, profile_exists
+    # Ensure base profile exists first (for cloning if needed)
+    base_dir = ensure_base_profile()
 
-    # Ensure base profile exists first
-    ensure_base_profile()
-
-    # Create profile if needed — clone from daemoncraft-base, not generic default
-    if profile_exists(profile_name):
-        profile_dir = get_profile_dir(profile_name)
-        log(f"Profile '{profile_name}' exists, updating...", cast_name)
+    # Create workspace if it doesn't exist — clone from daemoncraft-base
+    if not profile_dir.exists():
+        log(f"Creating workspace for {name} at {profile_dir}", cast_name)
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        # Copy base structure from daemoncraft-base
+        for item in base_dir.iterdir():
+            if item.name in (".hermes_history", ".update_check", "auth.lock"):
+                continue
+            dst = profile_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, dst)
+        log(f"Cloned base profile into workspace for {name}", cast_name)
     else:
-        log(f"Creating profile: {profile_name}", cast_name)
-        profile_dir = create_profile(name=profile_name, clone_from=BASE_PROFILE_NAME, clone_config=True)
+        log(f"Workspace for {name} exists, updating...", cast_name)
 
     # Build composite SOUL: base + cast soul + character prompt
     soul_parts = []
@@ -273,7 +285,12 @@ def setup_agent_profile(
     config_path = profile_dir / "config.yaml"
     config = yaml.safe_load(config_path.read_text()) or {} if config_path.exists() else {}
 
+    # Preserve gateway platform config if it exists
+    platforms = config.get("platforms", {})
+
     # Set model with provider — infer provider from model name if not specified
+    provider = None
+    base_url = None
     if model:
         provider = agent.get("provider")
         base_url = agent.get("base_url")
@@ -304,11 +321,20 @@ def setup_agent_profile(
             stale = [k for k in config["providers"].keys() if k != provider]
             for k in stale:
                 del config["providers"][k]
+            # Determine api_mode: openai for most providers, anthropic_messages only
+            # when the endpoint is explicitly Anthropic-compatible.
+            api_mode = "openai"
+            if provider == "anthropic" or (base_url and base_url.rstrip("/").endswith("/anthropic")):
+                api_mode = "anthropic_messages"
             config["providers"][provider] = {
                 "provider": provider,
                 "base_url": base_url,
-                "api_mode": "anthropic_messages",
+                "api_mode": api_mode,
             }
+
+    # Restore platforms config if it was present
+    if platforms:
+        config["platforms"] = platforms
 
     config_path.write_text(yaml.dump(config, default_flow_style=False, sort_keys=False))
 
@@ -344,6 +370,22 @@ def setup_agent_profile(
         new_lines = [ln for ln in new_lines if not ln.startswith(f"{base_url_key}=")]
         new_lines.append(f"{base_url_key}={base_url}")
         log(f"Set {base_url_key}={base_url} in profile .env for {name}", cast_name)
+
+    # Ensure MiniMax API key is in workspace .env so agent_loop can authenticate
+    minimax_key = os.environ.get("MINIMAX_API_KEY", "")
+    if not minimax_key:
+        hermes_env = Path.home() / ".hermes" / ".env"
+        if hermes_env.exists():
+            for line in hermes_env.read_text().splitlines():
+                if line.startswith("MINIMAX_API_KEY="):
+                    minimax_key = line.split("=", 1)[1].strip()
+                    break
+    if minimax_key:
+        new_lines = [ln for ln in new_lines if not ln.startswith("MINIMAX_API_KEY=")]
+        new_lines.append(f"MINIMAX_API_KEY={minimax_key}")
+        new_lines = [ln for ln in new_lines if not ln.startswith("OPENAI_API_KEY=")]
+        new_lines.append(f"OPENAI_API_KEY={minimax_key}")
+        log(f"Set MINIMAX_API_KEY in profile .env for {name}", cast_name)
 
     env_path.write_text("\n".join(new_lines) + "\n")
 
@@ -426,11 +468,11 @@ def start_agent(
     port: int,
     interval: int = 30,
     always_chat: bool = False,
-    max_chat_chars: int | None = None,
+    max_chat_chars: Optional[int] = None,
     immortal: bool = False,
 ) -> int:
     """Start the Hermes agent using the native persistent loop. Returns PID."""
-    profile_name = agent_name.lower().replace(" ", "-")
+    profile_dir = get_agent_workspace_dir(agent_name)
     lf = log_file(cast_name, agent_name, "agent")
     out = open(lf, "a")
 
@@ -440,7 +482,7 @@ def start_agent(
 
     standby_file = str(get_pid_dir(cast_name) / f"{agent_name}_standby")
 
-    # Ensure MiniMax API key is available — read from profile .env if not in shell env
+    # Ensure MiniMax API key is available — read from workspace .env if not in shell env
     minimax_key = os.environ.get("MINIMAX_API_KEY", "")
     if not minimax_key:
         # Try global hermes .env
@@ -451,10 +493,10 @@ def start_agent(
                     minimax_key = line.split("=", 1)[1].strip()
                     break
     if not minimax_key:
-        # Try profile .env
-        profile_env = Path.home() / ".hermes" / "profiles" / profile_name / ".env"
-        if profile_env.exists():
-            for line in profile_env.read_text().splitlines():
+        # Try workspace .env
+        workspace_env = profile_dir / ".env"
+        if workspace_env.exists():
+            for line in workspace_env.read_text().splitlines():
                 if line.startswith("MINIMAX_API_KEY="):
                     minimax_key = line.split("=", 1)[1].strip()
                     break
@@ -482,7 +524,7 @@ def start_agent(
     initial_prompt = "Begin."
     log(f"Starting persistent agent for {agent_name}...", cast_name)
     proc = subprocess.Popen(
-        [hermes_venv_python, agent_loop_script, "--profile", profile_name, "--prompt", initial_prompt, "--interval", str(interval)],
+        [hermes_venv_python, agent_loop_script, "--profile-dir", str(profile_dir), "--prompt", initial_prompt, "--interval", str(interval)],
         env=env,
         stdout=out,
         stderr=subprocess.STDOUT,
@@ -706,32 +748,36 @@ def cmd_update(cast_name: str, cast: dict, mc_host: str, mc_port: int):
     log(f"Updating cast '{cast_name}' with latest code...", cast_name)
     cmd_stop(cast_name, cast)
     time.sleep(2)
-    # Force profile re-setup by removing old profile dirs
+
     agents = cast.get("agents", [])
     for agent in agents:
         name = agent["name"]
-        profile_name = name.lower().replace(" ", "-")
-        profile_dir = Path.home() / ".hermes" / "profiles" / profile_name
-        if profile_dir.exists():
-            # Persist plan and locations across update
-            workspace_dir = profile_dir / "workspace"
-            backup_dir = get_run_dir(cast_name) / "backup" / profile_name
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            for fname in ("plan-steve.json", "locations-steve.json"):
-                src = workspace_dir / fname
-                if src.exists():
-                    shutil.copy2(src, backup_dir / fname)
-                    log(f"Saved {fname} for {name}", cast_name)
-            log(f"Removing old profile for {name}...", cast_name)
-            shutil.rmtree(profile_dir)
+        profile_dir = get_agent_workspace_dir(name)
+        # Backup workspace data (plans, locations) before clearing generated files
+        workspace_dir = profile_dir / "workspace"
+        backup_dir = get_run_dir(cast_name) / "backup" / name.lower().replace(" ", "-")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("plan-steve.json", "locations-steve.json"):
+            src = workspace_dir / fname
+            if src.exists():
+                shutil.copy2(src, backup_dir / fname)
+                log(f"Saved {fname} for {name}", cast_name)
+
+        # Clear generated files to force recreation from latest templates
+        for generated in ("SOUL.md", "BODY.md"):
+            gen_path = profile_dir / generated
+            if gen_path.exists():
+                gen_path.unlink()
+                log(f"Cleared {generated} for {name} (will regenerate)", cast_name)
+
     cmd_start(cast_name, cast, mc_host, mc_port)
+
     # Restore persisted files
     for agent in agents:
         name = agent["name"]
-        profile_name = name.lower().replace(" ", "-")
-        profile_dir = Path.home() / ".hermes" / "profiles" / profile_name
+        profile_dir = get_agent_workspace_dir(name)
         workspace_dir = profile_dir / "workspace"
-        backup_dir = get_run_dir(cast_name) / "backup" / profile_name
+        backup_dir = get_run_dir(cast_name) / "backup" / name.lower().replace(" ", "-")
         for fname in ("plan-steve.json", "locations-steve.json"):
             src = backup_dir / fname
             dst = workspace_dir / fname

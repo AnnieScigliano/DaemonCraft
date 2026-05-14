@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from typing import Optional
 
 # Ensure Hermes is on path
 HERMES_DIR = Path.home() / ".hermes" / "hermes-agent"
@@ -342,14 +343,24 @@ def format_plan(plan: dict) -> str:
     return "\n".join(lines)
 
 
-def load_profile_config(profile_name: str) -> dict:
-    """Load config from a Hermes profile directory."""
-    from hermes_cli.profiles import get_profile_dir, profile_exists
+def load_profile_config(profile_name: str = "", profile_dir: Optional[Path] = None) -> tuple:
+    """Load config from a Hermes profile directory.
 
-    if not profile_exists(profile_name):
-        raise ValueError(f"Profile '{profile_name}' does not exist")
+    Accepts either a profile name (resolved via hermes_cli.profiles) or a
+    direct profile_dir path for workspace-based deployments.
+    """
+    if profile_dir is None:
+        if not profile_name:
+            raise ValueError("Either profile_name or profile_dir must be provided")
+        from hermes_cli.profiles import get_profile_dir, profile_exists
+        if not profile_exists(profile_name):
+            raise ValueError(f"Profile '{profile_name}' does not exist")
+        profile_dir = get_profile_dir(profile_name)
+    else:
+        profile_dir = Path(profile_dir).resolve()
+        if not profile_dir.is_dir():
+            raise ValueError(f"Profile directory does not exist: {profile_dir}")
 
-    profile_dir = get_profile_dir(profile_name)
     config_path = profile_dir / "config.yaml"
 
     # Load profile .env so credentials (MINIMAX_API_KEY, etc.) are available.
@@ -393,7 +404,7 @@ def load_profile_config(profile_name: str) -> dict:
     env_path = profile_dir / ".env"
     if env_path.exists():
         from dotenv import load_dotenv
-        load_dotenv(dotenv_path=str(env_path), override=True)
+        load_dotenv(dotenv_path=str(env_path))
 
     return config, profile_dir
 
@@ -656,7 +667,7 @@ def _quest_engine_loop():
             return {}
 
     def load_blueprint(name):
-        bp_path = Path.home() / "Projects" / "DaemonCraft" / "agents" / "blueprints" / name
+        bp_path = Path("/Users/altermundi/Documents/AlterMundi/DaemonCraft/agents/blueprints") / name
         try:
             return json.loads(bp_path.read_text())
         except Exception:
@@ -995,9 +1006,9 @@ def start_daemon_guardian():
 # Main loop
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
+def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30, profile_dir: Optional[Path] = None):
     """Run an AIAgent in a persistent event-driven loop."""
-    config, profile_dir = load_profile_config(profile_name)
+    config, profile_dir = load_profile_config(profile_name, profile_dir)
 
     model_cfg = config.get("model", {})
     if isinstance(model_cfg, dict):
@@ -1042,8 +1053,24 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
     api_key = None
     if provider == "minimax":
         api_key = os.environ.get("MINIMAX_API_KEY")
+        # Fallback: read directly from workspace .env if env var is missing
+        if not api_key:
+            env_path = profile_dir / ".env"
+            if env_path.exists():
+                for line in env_path.read_text().splitlines():
+                    if line.startswith("MINIMAX_API_KEY="):
+                        api_key = line.split("=", 1)[1].strip()
+                        break
     elif provider == "minimax-cn":
         api_key = os.environ.get("MINIMAX_CN_API_KEY")
+        if not api_key:
+            env_path = profile_dir / ".env"
+            if env_path.exists():
+                for line in env_path.read_text().splitlines():
+                    if line.startswith("MINIMAX_CN_API_KEY="):
+                        api_key = line.split("=", 1)[1].strip()
+                        break
+    print(f"[loop] API key lookup: provider={provider}, key_exists={bool(api_key)}, key_len={len(api_key) if api_key else 0}")
 
     agent = AIAgent(
         model=model,
@@ -1066,9 +1093,9 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
 
     global next_turn_time
 
-def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
+def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30, profile_dir: Optional[Path] = None):
     """Run an AIAgent in a persistent event-driven loop."""
-    config, profile_dir = load_profile_config(profile_name)
+    config, profile_dir = load_profile_config(profile_name, profile_dir)
 
     model_cfg = config.get("model", {})
     if isinstance(model_cfg, dict):
@@ -1101,10 +1128,39 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
     print(f"[loop] MC_API_URL: {mc_api_url}")
     print(f"[loop] Interval: {interval}s")
 
+    # Pass API key explicitly for non-OpenRouter providers
+    api_key = None
+    if provider == "minimax":
+        api_key = os.environ.get("MINIMAX_API_KEY")
+        if not api_key:
+            env_path = profile_dir / ".env"
+            if env_path.exists():
+                for line in env_path.read_text().splitlines():
+                    if line.startswith("MINIMAX_API_KEY="):
+                        api_key = line.split("=", 1)[1].strip()
+                        break
+    elif provider == "minimax-cn":
+        api_key = os.environ.get("MINIMAX_CN_API_KEY")
+        if not api_key:
+            env_path = profile_dir / ".env"
+            if env_path.exists():
+                for line in env_path.read_text().splitlines():
+                    if line.startswith("MINIMAX_CN_API_KEY="):
+                        api_key = line.split("=", 1)[1].strip()
+                        break
+    print(f"[loop] API key lookup: provider={provider}, key_exists={bool(api_key)}, key_len={len(api_key) if api_key else 0}")
+
+    # Force-set API key in environment so OpenAI SDK can find it
+    if api_key:
+        os.environ["OPENAI_API_KEY"] = api_key
+        os.environ["MINIMAX_API_KEY"] = api_key
+        print(f"[loop] Set OPENAI_API_KEY and MINIMAX_API_KEY in os.environ")
+
     agent = AIAgent(
         model=model,
         provider=provider,
         base_url=base_url,
+        api_key=api_key,
         enabled_toolsets=toolsets,
         ephemeral_system_prompt=system_prompt,
         platform="cli",
@@ -1114,6 +1170,7 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
         reasoning_config={"enabled": False},
         max_iterations=8,
     )
+    print(f"[loop] AIAgent created. agent.api_key exists={bool(agent.api_key)}, len={len(agent.api_key) if agent.api_key else 0}")
 
     global current_agent
     current_agent = agent
@@ -1314,12 +1371,17 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 30):
 
 def main():
     parser = argparse.ArgumentParser(description="Hermes-native persistent agent loop")
-    parser.add_argument("--profile", required=True, help="Hermes profile name")
+    parser.add_argument("--profile", help="Hermes profile name (legacy)")
+    parser.add_argument("--profile-dir", dest="profile_dir", help="Direct path to profile directory (workspace mode)")
     parser.add_argument("--prompt", default="Begin.", help="Initial prompt")
     parser.add_argument("--interval", type=int, default=30, help="Seconds between idle turns")
     args = parser.parse_args()
 
-    run_agent_loop(args.profile, args.prompt, args.interval)
+    if not args.profile and not args.profile_dir:
+        parser.error("Either --profile or --profile-dir is required")
+
+    profile_dir = Path(args.profile_dir) if args.profile_dir else None
+    run_agent_loop(args.profile or "", args.prompt, args.interval, profile_dir)
 
 
 if __name__ == "__main__":

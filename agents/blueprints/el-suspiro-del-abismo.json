@@ -1,0 +1,445 @@
+{
+  "metadata": {
+    "title": "El Suspiro del Abismo",
+    "theme": "Un abismo antiguo bajo las islas guarda pruebas de una civilizacion que se hundio bajo el mar. Los espiritus de los antiguos aun habitan las profundidades.",
+    "tone": "Misterio melancolico, belleza oscura, tension ambiental",
+    "author": "CompAII / arquitecto",
+    "version": "1.0",
+    "difficulty": "normal",
+    "estimated_duration": "45-60 minutos",
+    "target_age": "10+"
+  },
+  "setting": {
+    "biome": "ocean",
+    "center": {
+      "x": 900,
+      "y": 65,
+      "z": 900
+    },
+    "radius": 250,
+    "time_lock": null,
+    "weather_lock": null,
+    "border_blocks": [
+      "prismarine",
+      "dark_prismarine",
+      "sea_lantern"
+    ]
+  },
+  "init": {
+    "description": "Setup sensors and spawn structures for El Suspiro del Abismo.",
+    "sensors": [
+      {
+        "name": "dc_llegada_isla",
+        "criterion": "dummy",
+        "poll_command": "/execute as @a at @s positioned 900 65 900 if entity @s[distance=..40] run scoreboard players set @s dc_llegada_isla 1"
+      },
+      {
+        "name": "dc_ofrenda_coral",
+        "criterion": "minecraft.picked_up:minecraft.heart_of_the_sea"
+      },
+      {
+        "name": "dc_ofrenda_echo",
+        "criterion": "minecraft.picked_up:minecraft.echo_shard"
+      },
+      {
+        "name": "dc_ofrenda_escudo",
+        "criterion": "minecraft.picked_up:minecraft.shield"
+      },
+      {
+        "name": "dc_llegada_trono",
+        "criterion": "dummy",
+        "poll_command": "/execute as @a at @s positioned 900 65 920 if entity @s[distance=..12] run scoreboard players set @s dc_llegada_trono 1"
+      },
+      {
+        "name": "dc_mato_guardian",
+        "criterion": "minecraft.killed:minecraft.elder_guardian"
+      }
+    ],
+    "commands": [
+      "/say [Suspiro del Abismo] Generando estructuras del abismo...",
+      "/place structure minecraft:trial_chambers 1000 50 900",
+      "/place structure minecraft:ancient_city 900 30 1100",
+      "/place structure minecraft:shipwreck 850 64 900",
+      "/setblock 900 66 905 chest[facing=north]{Items:[{Slot:13b,id:\"minecraft:heart_of_the_sea\",Count:1b,tag:{display:{Name:'{\"text\":\"Coralina del Oceano\",\"italic\":false,\"color\":\"aqua\"}'}}}]}",
+      "/setblock 890 66 900 chest[facing=east]{Items:[{Slot:13b,id:\"minecraft:echo_shard\",Count:1b,tag:{display:{Name:'{\"text\":\"Eco del Abismo\",\"italic\":false,\"color\":\"dark_aqua\"}'}}}]}",
+      "/setblock 910 66 900 chest[facing=west]{Items:[{Slot:13b,id:\"minecraft:shield\",Count:1b,tag:{display:{Name:'{\"text\":\"Escudo del Campeon\",\"italic\":false,\"color\":\"gold\"}'}}}]}",
+      "/fill 898 65 918 902 65 922 prismarine",
+      "/setblock 900 66 920 sea_lantern",
+      "/particle minecraft:ambient_entity_effect 900 70 900 5 5 5 0.5 200 force"
+    ]
+  },
+  "cleanup": {
+    "description": "Remove all sensors and clean up adventure entities.",
+    "action": "mc_story(action='cleanup_sensors')"
+  },
+  "phases": [
+    {
+      "name": "la_llamada",
+      "description": "El jugador llega al archipielago. Las islas flotan sobre un oceano sin fondo. Algo respira abajo.",
+      "timeout_minutes": 15,
+      "trigger": {
+        "type": "sensor",
+        "sensor": "dc_llegada_isla",
+        "expected_value": 1
+      },
+      "objectives": [
+        {
+          "id": 0,
+          "title": "Seguir la Llamada",
+          "description": "Las islas flotan sobre un abismo sin fondo. Algo respira abajo. Acercate al centro del archipielago."
+        }
+      ],
+      "events": [
+        {
+          "type": "command",
+          "description": "Efectos visuales de la anomalia",
+          "command": "/particle minecraft:ambient_entity_effect 900 70 900 5 5 5 0.5 200 force"
+        },
+        {
+          "type": "command",
+          "description": "Sonido de susurro del abismo",
+          "command": "/playsound ambient.underwater.loop.additions.ultra_rare ambient @p 900 65 900 2 0.8"
+        },
+        {
+          "type": "chat",
+          "as": "narrator",
+          "lines": [
+            "El viento aqui no sopla... suspira.",
+            "Las islas flotan sobre un oceano que no tiene fondo. O si lo tiene, nadie ha vuelto para contarlo.",
+            "Hay senales antiguas talladas en la prismarina. Cuentan de tres ofrendas escondidas en las estructuras que rodean el abismo.",
+            "Trial Chambers al este. Ancient City al sur. Un barco fantasma al oeste.",
+            "Reune las tres ofrendas y traelas al Trono del Vacio."
+          ]
+        },
+        {
+          "type": "command",
+          "description": "Titulo en pantalla",
+          "command": "/title @p title {\"text\":\"EL SUSPIRO DEL ABISMO\",\"color\":\"dark_aqua\",\"bold\":true}"
+        },
+        {
+          "type": "command",
+          "description": "Subtitulo",
+          "command": "/title @p subtitle {\"text\":\"Algo respira abajo...\",\"color\":\"gray\",\"italic\":true}"
+        }
+      ],
+      "flags": {
+        "llego_a_islas": true
+      }
+    },
+    {
+      "name": "ofrenda_del_mar",
+      "description": "El jugador encuentra la Coralina del Oceano en las Trial Chambers. Es la primera ofrenda.",
+      "timeout_minutes": 20,
+      "trigger": {
+        "type": "sensor",
+        "sensor": "dc_ofrenda_coral",
+        "expected_value": 1
+      },
+      "objectives": [
+        {
+          "id": 1,
+          "title": "Coralina del Oceano",
+          "description": "La primera ofrenda yace en las Trial Chambers del este. Un corazon de mar convertido en luz."
+        }
+      ],
+      "events": [
+        {
+          "type": "command",
+          "description": "Particulas de la ofrenda",
+          "command": "/particle minecraft:nautilus 900 70 900 3 3 3 1 100 force"
+        },
+        {
+          "type": "command",
+          "description": "Sonido de descubrimiento",
+          "command": "/playsound block.conduit.ambient ambient @p ~ ~ ~ 1 1.2"
+        },
+        {
+          "type": "chat",
+          "as": "narrator",
+          "lines": [
+            "El corazon del mar late en tus manos.",
+            "La Coralina del Oceano... los antiguos la usaban para hablar con las profundidades.",
+            "Primera ofrenda reunida. Faltan dos."
+          ]
+        }
+      ],
+      "flags": {
+        "tiene_coralina": true
+      }
+    },
+    {
+      "name": "ofrenda_del_eco",
+      "description": "El jugador recoge el Eco del Abismo de la Ancient City. Segunda ofrenda.",
+      "timeout_minutes": 20,
+      "trigger": {
+        "type": "sensor",
+        "sensor": "dc_ofrenda_echo",
+        "expected_value": 1
+      },
+      "objectives": [
+        {
+          "id": 2,
+          "title": "Eco del Abismo",
+          "description": "La segunda ofrenda duerme en la ciudad ahogada al sur. Un eco que no se desvanece."
+        }
+      ],
+      "events": [
+        {
+          "type": "command",
+          "description": "Particulas del eco",
+          "command": "/particle minecraft:sonic_boom 900 70 900 2 2 2 0 20 force"
+        },
+        {
+          "type": "command",
+          "description": "Sonido del eco",
+          "command": "/playsound entity.warden.ambient ambient @p ~ ~ ~ 0.5 0.8"
+        },
+        {
+          "type": "chat",
+          "as": "narrator",
+          "lines": [
+            "El eco no es un sonido. Es un recuerdo que se niega a morir.",
+            "La ciudad ahogada susurra tu nombre. O quiza sea solo el viento entre las ruinas.",
+            "Segunda ofrenda reunida. Una mas."
+          ]
+        }
+      ],
+      "flags": {
+        "tiene_echo": true
+      }
+    },
+    {
+      "name": "ofrenda_del_escudo",
+      "description": "El jugador obtiene el Escudo del Campeon del barco fantasma. Tercera ofrenda.",
+      "timeout_minutes": 20,
+      "trigger": {
+        "type": "sensor",
+        "sensor": "dc_ofrenda_escudo",
+        "expected_value": 1
+      },
+      "objectives": [
+        {
+          "id": 3,
+          "title": "Escudo del Campeon",
+          "description": "La tercera ofrenda navega en el barco fantasma del oeste. Un escudo que protegio a un rey olvidado."
+        }
+      ],
+      "events": [
+        {
+          "type": "command",
+          "description": "Particulas del escudo",
+          "command": "/particle minecraft:enchant 900 70 900 3 3 3 0.5 100 force"
+        },
+        {
+          "type": "command",
+          "description": "Sonido del hallazgo",
+          "command": "/playsound item.armor.equip_iron ambient @p ~ ~ ~ 1 1"
+        },
+        {
+          "type": "chat",
+          "as": "narrator",
+          "lines": [
+            "El Escudo del Campeon... pesado de gloria perdida.",
+            "Tres ofrendas. Tres promesas rotas. Tres piezas de un acertijo antiguo.",
+            "Ahora, al Trono del Vacio. Alli el abismo juzga intenciones."
+          ]
+        },
+        {
+          "type": "command",
+          "description": "Construir puentes de cristal hacia el trono",
+          "command": "/fill 898 65 901 902 65 919 glass"
+        }
+      ],
+      "flags": {
+        "tiene_escudo": true,
+        "puentes_activados": true
+      }
+    },
+    {
+      "name": "el_trono_del_vacio",
+      "description": "El jugador llega al Trono del Vacio en la Isla 5. Aparece el Guardian del Abismo.",
+      "timeout_minutes": 20,
+      "trigger": {
+        "type": "sensor",
+        "sensor": "dc_llegada_trono",
+        "expected_value": 1
+      },
+      "objectives": [
+        {
+          "id": 4,
+          "title": "El Trono del Vacio",
+          "description": "Las islas se conectan con puentes de cristal. Entrega las ofrendas en el trono."
+        }
+      ],
+      "events": [
+        {
+          "type": "command",
+          "description": "Spawn del Guardian del Abismo",
+          "command": "/summon minecraft:elder_guardian 900 64 925 {CustomName:'\"Guardian del Abismo\"',CustomNameVisible:1b,PersistenceRequired:1b,Health:80f}"
+        },
+        {
+          "type": "command",
+          "description": "Efectos del trono",
+          "command": "/particle minecraft:elder_guardian 900 70 920 5 5 5 0 100 force"
+        },
+        {
+          "type": "command",
+          "description": "Sonido de aparicion",
+          "command": "/playsound entity.elder_guardian.curse ambient @p 900 65 920 2 0.5"
+        },
+        {
+          "type": "chat",
+          "as": "narrator",
+          "lines": [
+            "El Trono del Vacio no es un altar. Es una pregunta hecha piedra.",
+            "Las tres ofrendas brillan en tus manos. El abismo observa.",
+            "Pero las ofrendas no bastan. El Guardian del Abismo despierta.",
+            "No es malo. Es el ultimo vigilante de una civilizacion que se olvido de existir.",
+            "Para completar la prueba, debes demostrar que entendes: no se conquista el abismo. Se le sobrevive."
+          ]
+        },
+        {
+          "type": "command",
+          "description": "Titulo del boss",
+          "command": "/title @p title {\"text\":\"GUARDIAN DEL ABISMO\",\"color\":\"dark_red\",\"bold\":true}"
+        }
+      ],
+      "flags": {
+        "llego_al_trono": true,
+        "guardian_despertado": true
+      }
+    },
+    {
+      "name": "la_purificacion",
+      "description": "El Guardian del Abismo cae. El jugador ha pasado la prueba. El abismo susurra su nombre.",
+      "timeout_minutes": 15,
+      "trigger": {
+        "type": "sensor",
+        "sensor": "dc_mato_guardian",
+        "expected_value": 1
+      },
+      "objectives": [
+        {
+          "id": 5,
+          "title": "Sobrevivir al Abismo",
+          "description": "El Guardian del Abismo no es un enemigo. Es una prueba. Demuestra que entiendes."
+        }
+      ],
+      "events": [
+        {
+          "type": "command",
+          "description": "Eliminar al Guardian",
+          "command": "/kill @e[type=elder_guardian,name=\"Guardian del Abismo\",limit=1]"
+        },
+        {
+          "type": "command",
+          "description": "Particulas de purificacion",
+          "command": "/particle minecraft:end_rod 900 70 920 5 5 5 0.1 300 force"
+        },
+        {
+          "type": "command",
+          "description": "Sonido de victoria",
+          "command": "/playsound ui.toast.challenge_complete ambient @p ~ ~ ~ 1 1"
+        },
+        {
+          "type": "command",
+          "description": "Recompensa: diamantes",
+          "command": "/give @p diamond 5"
+        },
+        {
+          "type": "command",
+          "description": "Recompensa: netherite",
+          "command": "/give @p netherite_ingot 1"
+        },
+        {
+          "type": "command",
+          "description": "Recompensa: manzana dorada",
+          "command": "/give @p golden_apple 1"
+        },
+        {
+          "type": "chat",
+          "as": "narrator",
+          "lines": [
+            "La luz vuelve al abismo. No con fuerza... con comprension.",
+            "El Guardian no murio. Simplemente... descanso.",
+            "Los antiguos susurran tu nombre entre las olas. Ya no eres un extranjero.",
+            "El Suspiro del Abismo se convierte en cancion. Y tu... en parte del codigo."
+          ]
+        },
+        {
+          "type": "command",
+          "description": "Titulo de completitud",
+          "command": "/title @p title {\"text\":\"SUSPIRO DEL ABISMO\",\"color\":\"gold\",\"bold\":true}"
+        },
+        {
+          "type": "command",
+          "description": "Subtitulo final",
+          "command": "/title @p subtitle {\"text\":\"Completado\",\"color\":\"aqua\"}"
+        }
+      ],
+      "flags": {
+        "aventura_completada": true,
+        "purifico_abismo": true
+      }
+    }
+  ],
+  "entities": [
+    {
+      "name": "Guardian del Abismo",
+      "type": "elder_guardian",
+      "location": {
+        "x": 900,
+        "y": 64,
+        "z": 925
+      },
+      "properties": {
+        "CustomName": "Guardian del Abismo",
+        "CustomNameVisible": true,
+        "PersistenceRequired": true,
+        "Health": 80
+      }
+    }
+  ],
+  "objects": [
+    {
+      "name": "Diario del Abismo",
+      "type": "written_book",
+      "location": {
+        "x": 900,
+        "y": 66,
+        "z": 920
+      },
+      "content": {
+        "title": "Diario del Abismo",
+        "author": "Unknown",
+        "pages": [
+          "Dia 1. Las islas no flotan. Cuelgan. Del algo que vive abajo.\n\nDia 12. Encontre las Trial Chambers. El corazon del mar estaba alli, latiendo en la oscuridad.\n\nDia 30. Tres ofrendas. Tres promesas. El trono me espera.\n\nDia ??. No se conquista el abismo. Se le sobrevive."
+        ]
+      }
+    }
+  ],
+  "soundscape": [
+    {
+      "sound": "ambient.underwater.loop",
+      "trigger": "llego_a_islas=true",
+      "volume": 0.3,
+      "pitch": 0.7
+    },
+    {
+      "sound": "block.conduit.ambient",
+      "trigger": "tiene_coralina=true",
+      "volume": 0.5,
+      "pitch": 1.0
+    },
+    {
+      "sound": "music_disc.ward",
+      "trigger": "guardian_despertado=true",
+      "volume": 0.4,
+      "pitch": 0.8
+    }
+  ],
+  "completion": {
+    "condition": "aventura_completada = true",
+    "on_complete": "mc_story(action='log_event', event='El Suspiro del Abismo completado. El Guardian fue purificado.')"
+  }
+}
