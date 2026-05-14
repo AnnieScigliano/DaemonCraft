@@ -9,16 +9,23 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 AGENTS_ROOT = Path.home() / "agents"
-MEMORY_KIT_DIR = Path.home() / "Projects" / "hermes-memory-kit"
+MEMORY_KIT_DIR = Path.home() / "Documents" / "AlterMundi" / "hermes-memory-kit"
 HERMES_FORK_DIR = Path.home() / "Projects" / "hermes-agent"
 BOOTSTRAP_SCRIPT = MEMORY_KIT_DIR / "scripts" / "bootstrap_agent.py"
 SYSTEMD_TEMPLATE = MEMORY_KIT_DIR / "templates" / "systemd" / "hermes-gateway@.service"
 SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
+
+
+def _has_systemd() -> bool:
+    """Check if systemd is available (Linux). macOS uses launchd."""
+    return shutil.which("systemctl") is not None
 
 
 def _log(msg: str, cast_name: str | None = None) -> None:
@@ -214,18 +221,22 @@ HERMES_HOME={hermes_home}
             dst.symlink_to(src)
             _log(f"Symlinked skill: {name}", cast_name)
 
-    # ── 8. Install systemd service ─────────────────────────────
-    service_dst = SYSTEMD_USER_DIR / "hermes-gateway@.service"
-    if not service_dst.exists():
-        shutil.copy2(SYSTEMD_TEMPLATE, service_dst)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-        _log("Systemd service installed", cast_name)
+    # ── 8. Install systemd service (Linux only) ────────────────
+    if _has_systemd():
+        service_dst = SYSTEMD_USER_DIR / "hermes-gateway@.service"
+        if not service_dst.exists():
+            SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SYSTEMD_TEMPLATE, service_dst)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+            _log("Systemd service installed", cast_name)
 
-    # Enable the service for this agent
-    subprocess.run(
-        ["systemctl", "--user", "enable", f"hermes-gateway@{safe_name}.service"],
-        capture_output=True,
-    )
+        # Enable the service for this agent
+        subprocess.run(
+            ["systemctl", "--user", "enable", f"hermes-gateway@{safe_name}.service"],
+            capture_output=True,
+        )
+    else:
+        _log("Systemd not available (macOS) — gateway must be started manually", cast_name)
 
     # ── 9. Initialize memory DB ────────────────────────────────
     hmk_script = workspace / "scripts" / "hmk"
@@ -238,36 +249,124 @@ HERMES_HOME={hermes_home}
     return workspace
 
 
-def start_agent_gateway(agent_name: str, cast_name: str | None = None) -> None:
-    """Start (or restart) the systemd gateway service for this agent."""
+def _gateway_pid_file(agent_name: str) -> Path:
+    """Path to the PID file for manual gateway process tracking (macOS)."""
     safe_name = agent_name.lower().replace(" ", "-")
-    service = f"hermes-gateway@{safe_name}.service"
-    _log(f"Starting gateway: {service}", cast_name)
-    subprocess.run(
-        ["systemctl", "--user", "restart", service],
-        capture_output=True,
+    return AGENTS_ROOT / safe_name / ".gateway.pid"
+
+
+def start_agent_gateway(agent_name: str, cast_name: str | None = None) -> None:
+    """Start (or restart) the gateway service for this agent."""
+    safe_name = agent_name.lower().replace(" ", "-")
+
+    if _has_systemd():
+        service = f"hermes-gateway@{safe_name}.service"
+        _log(f"Starting gateway: {service}", cast_name)
+        subprocess.run(
+            ["systemctl", "--user", "restart", service],
+            capture_output=True,
+        )
+        return
+
+    # macOS / manual launch
+    workspace = AGENTS_ROOT / safe_name
+    hermes_home = workspace / "hermes-home"
+    venv_python = workspace / "venv" / "bin" / "python"
+    app_dir = workspace / "app"  # symlink to ~/.hermes/hermes-agent
+    pid_file = _gateway_pid_file(agent_name)
+
+    # Stop any existing gateway first
+    stop_agent_gateway(agent_name, cast_name)
+
+    _log(f"Starting gateway manually for {agent_name}...", cast_name)
+
+    # Load env vars from hermes-home/.env
+    env = {**os.environ}
+    env["HERMES_HOME"] = str(hermes_home)
+    env_file = hermes_home / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line and "=" in line and not line.startswith("#"):
+                key, val = line.split("=", 1)
+                env[key] = val
+
+    # Ensure the venv python exists
+    if not venv_python.exists():
+        _log(f"ERROR: venv python not found at {venv_python}", cast_name)
+        return
+
+    proc = subprocess.Popen(
+        [str(venv_python), "-m", "hermes_cli.main", "gateway", "run", "--replace"],
+        cwd=str(app_dir),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
+    pid_file.write_text(str(proc.pid))
+    _log(f"Gateway started for {agent_name} (PID {proc.pid})", cast_name)
 
 
 def stop_agent_gateway(agent_name: str, cast_name: str | None = None) -> None:
-    """Stop the systemd gateway service for this agent."""
+    """Stop the gateway service for this agent."""
     safe_name = agent_name.lower().replace(" ", "-")
-    service = f"hermes-gateway@{safe_name}.service"
-    _log(f"Stopping gateway: {service}", cast_name)
-    subprocess.run(
-        ["systemctl", "--user", "stop", service],
-        capture_output=True,
-    )
+
+    if _has_systemd():
+        service = f"hermes-gateway@{safe_name}.service"
+        _log(f"Stopping gateway: {service}", cast_name)
+        subprocess.run(
+            ["systemctl", "--user", "stop", service],
+            capture_output=True,
+        )
+        return
+
+    # macOS / manual stop
+    pid_file = _gateway_pid_file(agent_name)
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip())
+            if pid > 0:
+                _log(f"Stopping gateway for {agent_name} (PID {pid})...", cast_name)
+                os.kill(pid, signal.SIGTERM)
+                # Wait up to 5s for graceful exit
+                for _ in range(50):
+                    try:
+                        os.kill(pid, 0)
+                        time.sleep(0.1)
+                    except ProcessLookupError:
+                        break
+                else:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        except (ValueError, ProcessLookupError):
+            pass
+        pid_file.unlink(missing_ok=True)
 
 
 def gateway_is_running(agent_name: str) -> bool:
-    """Check if the systemd gateway service is active."""
+    """Check if the gateway service is active."""
     safe_name = agent_name.lower().replace(" ", "-")
-    result = subprocess.run(
-        ["systemctl", "--user", "is-active", f"hermes-gateway@{safe_name}.service"],
-        capture_output=True, text=True,
-    )
-    return result.stdout.strip() == "active"
+
+    if _has_systemd():
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", f"hermes-gateway@{safe_name}.service"],
+            capture_output=True, text=True,
+        )
+        return result.stdout.strip() == "active"
+
+    # macOS / manual check
+    pid_file = _gateway_pid_file(agent_name)
+    if not pid_file.exists():
+        return False
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (ValueError, ProcessLookupError, OSError):
+        pid_file.unlink(missing_ok=True)
+        return False
 
 
 def get_agent_venv_python(agent_name: str) -> str:

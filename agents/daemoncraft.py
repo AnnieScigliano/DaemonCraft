@@ -372,6 +372,25 @@ def setup_agent_profile(
             shutil.copy2(skill_file, skills_dst / skill_file.name)
         log(f"Installed behavior skills for {name}", cast_name)
 
+    # ── Sync profile to per-agent hermes-home (macOS / HERMES_HOME compat) ──
+    safe_name = name.lower().replace(" ", "-")
+    hermes_home = Path.home() / "agents" / safe_name / "hermes-home"
+    if hermes_home.exists():
+        for item in ["config.yaml", ".env", "SOUL.md", "BODY.md"]:
+            src = profile_dir / item
+            dst = hermes_home / item
+            if src.exists():
+                shutil.copy2(src, dst)
+                log(f"Synced {item} to hermes-home", cast_name)
+        # Sync skills
+        src_skills = profile_dir / "skills"
+        dst_skills = hermes_home / "skills"
+        if src_skills.exists():
+            if dst_skills.exists():
+                shutil.rmtree(dst_skills)
+            shutil.copytree(src_skills, dst_skills)
+            log(f"Synced skills/ to hermes-home", cast_name)
+
     return profile_dir
 
 
