@@ -85,9 +85,9 @@ def bootstrap_agent_workspace(
             },
         },
         "fallback_providers": [],
-        "toolsets": ["embodiment", "memory", "vision", "terminal"],
+        "toolsets": ["embodiment", "memory", "vision"],
         "platform_toolsets": {
-            "daemoncraft": ["embodiment", "memory", "vision", "terminal"],
+            "daemoncraft": ["embodiment", "memory", "vision"],
         },
         "agent": {
             "max_turns": 6,
