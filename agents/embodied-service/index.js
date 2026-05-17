@@ -25,16 +25,41 @@ import { composeWorldState } from "./lib/world_state.js";
 import { callGemmaAndy, GEMMA_ANDY_MODEL, OLLAMA_URL } from "./lib/ollama.js";
 import { parseGemmaAndyResponse } from "./lib/parser.js";
 import { dispatch } from "./lib/dispatcher.js";
-import { setBotUrl } from "./lib/refs.js";
+import { setBotUrl, BOT_API_URL } from "./lib/refs.js";
 import { applyMitigations } from "./lib/mitigations.js";
 import {
   DEFAULT_GUARDIAN_CONSTRAINTS,
   DEFAULT_ALLOWED_TOOLS,
   DEFAULT_DEADLINE_SECONDS,
 } from "./lib/defaults.js";
-import { BOT_API_URL } from "./lib/refs.js";
+import { appendFile } from "node:fs/promises";
 
 const PORT = Number(process.env.EMBODIED_SERVICE_PORT || 7790);
+
+// Verification logging — JSONL for later analysis.
+const VERIFICATION_LOG_PATH = process.env.VERIFICATION_LOG_PATH
+  || `${process.env.HOME}/.local/share/daemoncraft/lab/logs/intent_verification.jsonl`;
+
+async function writeVerificationLog(entry) {
+  try {
+    await appendFile(VERIFICATION_LOG_PATH, JSON.stringify(entry) + "\n");
+  } catch (err) {
+    // Fire-and-forget: never fail the intent for logging issues.
+    logEvent({ event: "verification_log_failed", error: err.message });
+  }
+}
+
+function detectLanguage(text) {
+  if (!text) return "en";
+  const lowered = text.toLowerCase();
+  const esTokens = /\b(á|é|í|ó|ú|ñ|traé|miná|andá|vení|acordate|recordá|marcá|volvé|alejate|comé|tirá|equipá|recogé|agarrá|construí|atacá|defendé|seguime|decime|mostrame|hacé|algo|después|luego|jugador|posición|madera|cerca|lejos|aquí|acá|allí|ahí)\b/;
+  const enTokens = /\b(mine|go to|goto|follow|come|approach|eat|get|toss|equip|pick up|build|attack|defend|remember|return|move away|show|tell|player|position|wood|here|there|near|far|after|then)\b/;
+  const hasEs = esTokens.test(lowered);
+  const hasEn = enTokens.test(lowered);
+  if (hasEs && hasEn) return "mixed";
+  if (hasEs) return "es";
+  return "en";
+}
 
 // Load schema once at startup so /health surfaces it.
 const schema = loadSchema();
@@ -107,6 +132,7 @@ async function handleIntent(req, res) {
     previous_error = null,
     deadline_seconds = DEFAULT_DEADLINE_SECONDS,
     bot_api_url = null,
+    _verification_meta = null,
   } = body;
 
   if (!intent || typeof intent !== "string") {
@@ -138,7 +164,7 @@ async function handleIntent(req, res) {
   // a hard error: without world_state the model can't plan.
   let world_state;
   try {
-    world_state = await composeWorldState({ botUrl: bot_api_url });
+    world_state = await composeWorldState({ botUrl: bot_api_url, intent });
   } catch (err) {
     logEvent({ event: "world_state_failed", context_id, error: err.message });
     return jsonResponse(res, 502, {
@@ -233,7 +259,7 @@ async function handleIntent(req, res) {
         pattern_detected: "Ollama returned empty raw output",
         action_taken: "synthesized raise_guardian_event(model_unavailable) so upstream sees a signal",
       });
-      const r = await dispatch(synthesized);
+      const r = await dispatch(synthesized, null, filtered_allowed_tools);
       const elapsed_seconds = (Date.now() - t0) / 1000;
       logEvent({
         event: "intent_done",
@@ -296,118 +322,90 @@ async function handleIntent(req, res) {
     }
   }
 
-  // ── Dispatch with auto-retry via previous_error ──────────────────
-  // Gemma-Andy was trained to produce recovery plans when previous_error
-  // is populated. If a tool_call fails, we call the model again with the
-  // failure details so it can replan — rather than failing immediately.
-  const MAX_RETRIES = 1; // one recovery attempt per intent
-  const all_results = [];
-  let current_plan = mitigated_plan;
-  let retry_used = false;
-
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    const batch_results = [];
-    for (const call of current_plan.tool_calls) {
-      const r = await dispatch(call);
-      batch_results.push(r);
-      logEvent({
-        event: "tool_dispatch",
-        context_id,
-        tool: r.tool,
-        ok: r.ok,
-        error_type: r.error_type,
-        details: r.details ?? null,
-        attempt: attempt > 0 ? `retry_${attempt}` : "first",
-      });
-      if (!r.ok) {
-        // Stop this batch. If we have retries left, prepare recovery.
-        break;
-      }
-    }
-
-    all_results.push(...batch_results);
-    const batch_ok = batch_results.every((r) => r.ok);
-
-    if (batch_ok || attempt >= MAX_RETRIES) {
-      // Success or out of retries — done.
+  // ── Dispatch tool_calls in order, fail-fast on first failure ─────
+  // Per Mariano's canonical design: the embodied service is stateless
+  // and fail-fast. Recovery (previous_error, deterministic synthesis)
+  // is the consumer's (Hermes agent_loop) responsibility.
+  const execution_results = [];
+  for (const call of mitigated_plan.tool_calls) {
+    const r = await dispatch(call, null, filtered_allowed_tools);
+    execution_results.push(r);
+    logEvent({
+      event: "tool_dispatch",
+      context_id,
+      tool: r.tool,
+      ok: r.ok,
+      error_type: r.error_type,
+      details: r.details ?? null,
+      attempt: "first",
+    });
+    if (!r.ok) {
       break;
     }
-
-    // Compose previous_error from the first failure in this batch
-    const failed = batch_results.find((r) => !r.ok);
-    const previous_error = {
-      tool: failed.tool,
-      error_type: failed.error_type || "other",
-      details: failed.details || failed.error || "tool_call failed",
-    };
-
-    logEvent({
-      event: "retry_with_previous_error",
-      context_id,
-      previous_error,
-    });
-
-    // Build recovery payload — same intent/world_state/constraints,
-    // but with previous_error so Gemma-Andy composes a recovery plan.
-    const recovery_payload = {
-      high_level_command: intent,
-      world_state,
-      allowed_tools: filtered_allowed_tools,
-      guardian_constraints: constraints,
-      previous_error,
-    };
-
-    logEvent({
-      event: "ollama_recovery_call_start",
-      context_id,
-      previous_error,
-    });
-
-    const RECOVERY_TIMEOUT_SEC = 30; // recovery gets its own budget, not the original deadline
-    const recovery_controller = new AbortController();
-    const recovery_timer = setTimeout(() => recovery_controller.abort(), RECOVERY_TIMEOUT_SEC * 1000);
-
-    let recovery_result;
-    try {
-      recovery_result = await callGemmaAndy(recovery_payload, { signal: recovery_controller.signal });
-    } catch (err) {
-      clearTimeout(recovery_timer);
-      logEvent({ event: "ollama_recovery_call_failed", context_id, error: err.message });
-      break; // can't recover — return partial results
-    } finally {
-      clearTimeout(recovery_timer);
-    }
-
-    let recovery_parsed;
-    try {
-      recovery_parsed = parseGemmaAndyResponse(recovery_result.raw);
-    } catch (err) {
-      logEvent({ event: "recovery_parse_failed", context_id, error: err.message });
-      break; // can't parse recovery — return partial results
-    }
-
-    logEvent({
-      event: "ollama_recovery_call_done",
-      context_id,
-      elapsed_ms: recovery_result.elapsed_ms,
-      tool_call_count: recovery_parsed.plan.tool_calls.length,
-    });
-
-    retry_used = true;
-    current_plan = recovery_parsed.plan;
   }
 
   const elapsed_seconds = (Date.now() - t0) / 1000;
-  const all_ok = all_results.length > 0 && all_results.every((r) => r.ok);
+  const all_ok = execution_results.length > 0 && execution_results.every((r) => r.ok);
+
+  // ── Verification block (non-blocking, fire-and-forget log) ─────
+  const firstFailure = execution_results.find((r) => !r.ok) ?? null;
+  const expectedWorldStateKeys = [
+    "biome", "bot_health", "bot_position", "dimension", "hazards",
+    "hunger", "inventory", "light_level", "mbit_context", "nearby_blocks", "nearby_entities",
+    "player_position", "time_of_day", "weather", "zone_owner",
+  ];
+  const worldStateKeysPresent = world_state
+    ? expectedWorldStateKeys.filter((k) => k in world_state)
+    : [];
+  const worldStateKeysMissing = world_state
+    ? expectedWorldStateKeys.filter((k) => !(k in world_state))
+    : expectedWorldStateKeys;
+
+  let executionOutcome;
+  if (execution_results.length === 0) {
+    executionOutcome = "no_tools_emitted";
+  } else if (execution_results.every((r) => r.ok)) {
+    executionOutcome = "all_ok";
+  } else if (execution_results.some((r) => r.ok)) {
+    executionOutcome = "partial_failure";
+  } else {
+    executionOutcome = "all_failed";
+  }
+
+  const verification = {
+    intent_original: _verification_meta?.intent_original ?? intent,
+    intent_inferred_language: detectLanguage(intent),
+    allowed_tools_requested: requested,
+    allowed_tools_filtered: filtered_allowed_tools,
+    world_state_keys_present: worldStateKeysPresent,
+    world_state_keys_missing: worldStateKeysMissing,
+    execution_outcome: executionOutcome,
+    first_failure: firstFailure
+      ? { tool: firstFailure.tool, error_type: firstFailure.error_type, details: firstFailure.details }
+      : null,
+  };
+
+  // Structured JSONL log for later analysis.
+  const jsonlEntry = {
+    timestamp: new Date().toISOString(),
+    intent_original: _verification_meta?.intent_original ?? intent,
+    intent_normalized: intent,
+    policy_layer: _verification_meta?.policy_layer ?? "none",
+    category: _verification_meta?.category ?? "unknown",
+    allowed_tools: filtered_allowed_tools,
+    execution_results: execution_results.map((r) => ({ tool: r.tool, ok: r.ok, error_type: r.error_type, details: r.details })),
+    all_ok: all_ok,
+    elapsed_ms: Math.round(elapsed_seconds * 1000),
+  };
+  writeVerificationLog(jsonlEntry);
 
   logEvent({
     event: "intent_done",
     context_id,
     ok: all_ok,
     elapsed_seconds,
-    tool_call_count: all_results.length,
+    tool_call_count: execution_results.length,
     mitigation_count: mitigations.length,
-    retry_used,
     operational_risk: mitigated_plan.operational_risk,
   });
 
@@ -418,8 +416,7 @@ async function handleIntent(req, res) {
     ok: all_ok,
     intent: intent.slice(0, 200),
     plan: mitigated_plan?.body_plan || [],
-    tool_calls: (all_results || []).map(r => ({ tool: r.tool, ok: r.ok, error_type: r.error_type })),
-    retry_used,
+    tool_calls: (execution_results || []).map(r => ({ tool: r.tool, ok: r.ok, error_type: r.error_type })),
     elapsed_seconds,
     operational_risk: mitigated_plan.operational_risk,
   });
@@ -446,14 +443,13 @@ async function handleIntent(req, res) {
     ok: all_ok,
     context_id,
     plan: mitigated_plan,
-    plan_recovery: retry_used ? current_plan : undefined,
     plan_original: mitigations.length > 0 ? parsed.plan : undefined,
     think: parsed.think,
     mitigations: mitigations.length > 0 ? mitigations : undefined,
-    execution_results: all_results,
-    retry_used,
+    execution_results,
     elapsed_seconds,
     model: ollama_result.model,
+    verification,
   });
 }
 

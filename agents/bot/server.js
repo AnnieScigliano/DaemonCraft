@@ -58,6 +58,7 @@ import collectBlockPkg from 'mineflayer-collectblock';
 const collectBlock = collectBlockPkg.plugin;
 import minecraftData from 'minecraft-data';
 import { Vec3 } from 'vec3';
+import { encode as encodeMbit } from './lib/mbit.js';
 import {
   CURRENT_CAST,
   buildKnownNames,
@@ -247,6 +248,7 @@ let chatLog = [];
 let deathLog = [];
 let commandQueue = []; // complex commands for Hermes to process
 let currentTask = null; // background task state
+let actionInProgress = false; // guard: synchronous action running (watchdog must not interfere)
 let lastDeath = null;
 let hardcoreDead = false; // Once true, no reconnect — permanent death
 let lastHealth = 20;
@@ -565,6 +567,7 @@ async function createBotImpl() {
         const playerEntry = bot?.players?.[username];
         chatLog.push({ time: Date.now(), from: username, message, whisper: true, world: bot?.game?.dimension || 'unknown', uuid: playerEntry?.uuid || null });
         if (chatLog.length > MAX_LOG) chatLog.shift();
+        broadcastDashboard('chat', chatLog.slice(-30));
         log(`[Whisper] <${username}> ${message}`);
         commandQueue.push({
           time: Date.now(), from: username, command: message,
@@ -625,6 +628,16 @@ async function createBotImpl() {
       });
 
       // Death tracking
+      // Block changes → WebSocket real-time events for mBit visualizer
+      bot.on('blockUpdate', (oldBlock, newBlock) => {
+        if (!oldBlock || !newBlock) return;
+        broadcastDashboard('block_update', {
+          x: newBlock.position.x, y: newBlock.position.y, z: newBlock.position.z,
+          old_name: oldBlock.name, new_name: newBlock.name,
+          time: Date.now(),
+        });
+      });
+
       bot.on('death', () => {
         combatStats.deaths++;
         lastDeath = {
@@ -711,6 +724,11 @@ async function createBotImpl() {
       log(`Connected! Spawned at ${fmt(bot.entity.position.x)}, ${fmt(bot.entity.position.y)}, ${fmt(bot.entity.position.z)}`);
 
       // Start prismarine-viewer for screenshot capability
+      // DISABLED: causes Chrome zombie processes that consume 900%+ CPU
+      // when the bot disconnects/restarts. The viewer's WebSocket retry
+      // loop in Chrome headless saturates cores. Re-enable only when
+      // screenshot is actively needed, with proper cleanup.
+      /*
       try {
         const viewerPort = config.api.port + 1000;
         viewerServer = mineflayerViewer(bot, { port: viewerPort, firstPerson: true });
@@ -718,6 +736,7 @@ async function createBotImpl() {
       } catch (err) {
         log(`[Viewer] Failed to start: ${err.message}`);
       }
+      */
 
       resolve(bot);
     });
@@ -734,6 +753,60 @@ async function createBotImpl() {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function fmt(v) { return typeof v === 'number' ? Math.round(v * 10) / 10 : v; }
+
+/** Mine a 1-wide staircase upward to reach targetY.
+ *  Algorithm: face a wall, mine head-height block, mine block above it,
+ *  jump up one step, repeat until at targetY.
+ *  Uses the blocks around the bot — no inventory required.
+ */
+async function climbStaircase(bot, targetY) {
+  const startY = Math.floor(bot.entity.position.y);
+  if (startY >= targetY) return;
+
+  // Pick a direction to dig into (use the bot's current yaw)
+  const yaw = bot.entity.yaw;
+  const dirs = [
+    { dx: 1, dz: 0 },   // south (+x)
+    { dx: 0, dz: 1 },   // west  (+z)
+    { dx: -1, dz: 0 },  // north (-x)
+    { dx: 0, dz: -1 },  // east  (-z)
+  ];
+  const dirIdx = Math.round((yaw % (2 * Math.PI)) / (Math.PI / 2) + 4) % 4;
+  const dir = dirs[dirIdx];
+
+  for (let step = 0; step < (targetY - startY) * 2; step++) {
+    const curX = Math.floor(bot.entity.position.x);
+    const curY = Math.floor(bot.entity.position.y);
+    const curZ = Math.floor(bot.entity.position.z);
+
+    // Mine the block in front at head/chest level
+    const headBlock = bot.blockAt(new Vec3(curX + dir.dx, curY + 1, curZ + dir.dz));
+    if (headBlock && headBlock.name !== 'air' && headBlock.name !== 'cave_air') {
+      await bot.tool.equipForBlock(headBlock);
+      await bot.dig(headBlock, true);
+      await sleep(150);
+    }
+
+    // Mine the block above that (2 blocks up, to make room)
+    const topBlock = bot.blockAt(new Vec3(curX + dir.dx, curY + 2, curZ + dir.dz));
+    if (topBlock && topBlock.name !== 'air' && topBlock.name !== 'cave_air') {
+      await bot.tool.equipForBlock(topBlock);
+      await bot.dig(topBlock, true);
+      await sleep(150);
+    }
+
+    // Jump to the new step
+    bot.setControlState('jump', true);
+    bot.setControlState('forward', true);
+    await sleep(300);
+    bot.setControlState('jump', false);
+    bot.setControlState('forward', false);
+    await sleep(200);
+
+    if (Math.floor(bot.entity.position.y) >= targetY) break;
+  }
+  bot.clearControlStates();
+}
 
 // List visible entities by type with distances
 function nearbyEntitiesHint(bot, filterFn) {
@@ -762,6 +835,51 @@ function ensureBot() {
     throw new Error('Bot not connected. POST /connect to retry.');
   }
   return bot;
+}
+
+/** Find nearest safe air block for teleport within 3-block radius.
+ *  Returns adjusted coordinates if original spot (feet or head) is solid.
+ */
+function findSafeTeleportSpot(b, x, y, z) {
+  const bx = Math.floor(x);
+  const by = Math.floor(y);
+  const bz = Math.floor(z);
+  const isAir = (block) => block && (block.name === 'air' || block.name === 'cave_air');
+
+  // Original spot safe?
+  const feet = b.blockAt(new Vec3(bx, by, bz));
+  const head = b.blockAt(new Vec3(bx, by + 1, bz));
+  if (isAir(feet) && isAir(head)) {
+    return { x: bx, y: by, z: bz, adjusted: false };
+  }
+
+  // Search expanding shell sorted by Manhattan distance
+  const candidates = [];
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dz = -3; dz <= 3; dz++) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const dist = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
+        if (dist > 3) continue;
+        candidates.push({ dx, dy, dz, dist });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist);
+
+  for (const c of candidates) {
+    const tx = bx + c.dx;
+    const ty = by + c.dy;
+    const tz = bz + c.dz;
+    const f = b.blockAt(new Vec3(tx, ty, tz));
+    const h = b.blockAt(new Vec3(tx, ty + 1, tz));
+    if (isAir(f) && isAir(h)) {
+      return { x: tx, y: ty, z: tz, adjusted: true };
+    }
+  }
+
+  // No safe spot found within 3 blocks — abort to prevent suffocation
+  return null;
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1246,6 +1364,10 @@ function getFullState() {
     food: b.food,
     saturation: fmt(b.foodSaturation),
     position: posObj(),
+    yaw: b.entity.yaw,
+    pitch: b.entity.pitch,
+    yaw_degrees: fmt((b.entity.yaw * 180) / Math.PI),
+    pitch_degrees: fmt((b.entity.pitch * 180) / Math.PI),
     dimension: b.game?.dimension?.replace('minecraft:', '') || 'overworld',
     biome,
     time: time,
@@ -1295,6 +1417,7 @@ function getFullState() {
       error: currentTask.error || undefined,
       elapsed_s: currentTask.started ? Math.round((Date.now() - currentTask.started) / 1000) : undefined,
     } : null,
+    isInWater: b.entity.isInWater,
   };
 }
 
@@ -1335,7 +1458,9 @@ function getNearby(radius = 32) {
       type: e.name || e.mobType || 'unknown',
       distance: fmt(e.position.distanceTo(pos)),
       position: posObj(e.position),
-      health: e.health,
+      health: e.kind === 'player' && e.username
+        ? (b.players?.[e.username]?.health ?? 20)
+        : e.health,
       kind: e.type, // 'mob', 'player', 'object', etc.
     }));
 
@@ -1748,6 +1873,10 @@ const ACTIONS = {
     b.pathfinder.setGoal(null);
     try { b.stopDigging(); } catch {}
     if (b.pvp) try { b.pvp.stop(); } catch {}
+    // CRITICAL: Clear all control states to prevent phantom movement/digging
+    // when a new action starts. This prevents goals from previous actions
+    // from interfering with the current one.
+    b.clearControlStates();
     return { result: 'Stopped all actions.' };
   },
 
@@ -1780,17 +1909,26 @@ async collect({ block, count = 1 }) {
       : `No ${block} found within 64 blocks of ${pos.x}, ${pos.y}, ${pos.z}. Move to a better area or search for a different resource.`);
   }
 
-    // Filter out blocks directly under the bot (never dig straight down!)
+    // Only mine blocks at the bot's eye level or above.
+    // Use bot Y (eye level), not feet — the goto already put us at the block's Y,
+    // so comparing against feet would let through blocks at the bot's new lower level.
     const botPos = b.entity.position;
-    const safe = found.filter(pos => {
-      // Skip blocks directly below us (within 1 block horizontally, any depth below)
-      if (Math.abs(pos.x - Math.floor(botPos.x)) < 1 && 
-          Math.abs(pos.z - Math.floor(botPos.z)) < 1 && 
-          pos.y < Math.floor(botPos.y)) return false;
-      return true;
-    });
+    const botEyeY = Math.floor(botPos.y);
+    const botFeet = botEyeY - 1;
 
-    if (safe.length === 0) throw new Error(`Found ${found.length} ${block}, but none are safe to mine (likely directly below the bot). Move to the side, then collect again.`);
+    const safe = found.filter(pos => {
+      // Skip blocks directly under our feet
+      if (Math.abs(pos.x - Math.floor(botPos.x)) < 1 &&
+          Math.abs(pos.z - Math.floor(botPos.z)) < 1 &&
+          pos.y === botFeet) return false;
+      // Only mine at or above eye level — never dig downward
+      if (pos.y < botEyeY) return false;
+      return true;
+    }).sort((a, b) => b.y - a.y);
+
+    if (safe.length === 0) throw new Error(
+      `Found ${found.length} ${block}, but all are below your feet. ` +
+      `Move to lower ground or walk to where the ${block} is at eye level or above.`);
 
     let collected = 0;
     for (const pos of safe.slice(0, batchSize)) {
@@ -1798,9 +1936,22 @@ async collect({ block, count = 1 }) {
         const target = b.blockAt(pos);
         if (!target || target.name !== block) continue;
         await b.tool.equipForBlock(target);
+
+        // Navigate to stand one block ABOVE the target, so we mine down onto it
+        // rather than standing beside it at the same level (which creates a pit).
         if (b.entity.position.distanceTo(pos) > 4.5) {
-          await b.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3));
+          await b.pathfinder.goto(new goals.GoalNear(pos.x, pos.y + 1, pos.z, 3));
         }
+
+        // Safety: never mine the block directly under our feet
+        const nowFeet = Math.floor(b.entity.position.y) - 1;
+        const dxf = Math.abs(pos.x - Math.floor(b.entity.position.x));
+        const dzf = Math.abs(pos.z - Math.floor(b.entity.position.z));
+        if (dxf === 0 && dzf === 0 && pos.y === nowFeet) {
+          log(`[collect] Skipping ${block} at ${pos.x},${pos.y},${pos.z} — directly under bot`);
+          continue;
+        }
+
         await b.dig(target, true);
         collected++;
         await sleep(200);
@@ -2185,7 +2336,14 @@ async collect({ block, count = 1 }) {
     for (const [dx, dy, dz] of offsets) {
       const ref = b.blockAt(targetPos.offset(dx, dy, dz));
       if (ref && ref.name !== 'air' && ref.name !== 'cave_air') {
-        await b.placeBlock(ref, new Vec3(-dx, -dy, -dz));
+        // Use _genericPlace instead of placeBlock to avoid blockUpdate timeout
+        await b._genericPlace(ref, new Vec3(-dx, -dy, -dz), { swingArm: 'right', forceLook: true });
+        // Verify placement actually materialized — _genericPlace can silently fail
+        await new Promise(r => setTimeout(r, 200));
+        const placed = b.blockAt(targetPos);
+        if (!placed || placed.name === 'air' || placed.name === 'cave_air') {
+          throw new Error(`Placed ${blockName} at ${x}, ${y}, ${z} but block did not materialize. Retry or choose different coordinates.`);
+        }
         return { result: `Placed ${blockName} at ${x}, ${y}, ${z}` };
       }
     }
@@ -2248,7 +2406,8 @@ async collect({ block, count = 1 }) {
         if (ref && ref.name !== 'air' && ref.name !== 'cave_air') {
           hadSupport = true;
           try {
-            await b.placeBlock(ref, new Vec3(-dx, -dy, -dz));
+            // Use _genericPlace instead of placeBlock to avoid blockUpdate timeout
+            await b._genericPlace(ref, new Vec3(-dx, -dy, -dz), { swingArm: 'right', forceLook: true });
             placed++;
           } catch {
             failed++;
@@ -2587,28 +2746,48 @@ async collect({ block, count = 1 }) {
   async flee({ distance = 16, from }) {
     const b = ensureBot();
     const hostiles = ['zombie','skeleton','spider','creeper','enderman','witch','drowned','husk','stray','phantom','blaze','wither_skeleton','player'];
-    let threat;
-    if (from) {
-      // Flee from specific entity
-      const rawEnts = Object.values(b.entities).filter(e => e !== b.entity);
-      const visible = filterEntitiesFairPlay(rawEnts);
-      threat = visible.find(e => (e.name || '').toLowerCase().includes(from.toLowerCase()) || (e.username || '').toLowerCase().includes(from.toLowerCase()));
-    } else {
-      const rawEnts = Object.values(b.entities).filter(e => e !== b.entity);
-      const visible = filterEntitiesFairPlay(rawEnts);
-      threat = visible.find(e => hostiles.some(h => (e.name || '').includes(h)));
-    }
-    if (!threat) return { result: 'No threats nearby' };
 
-    const dx = b.entity.position.x - threat.position.x;
-    const dz = b.entity.position.z - threat.position.z;
+    // Determine flee direction: from coordinates ("x,y,z"), entity name, or nearest hostile
+    let fleeFromX, fleeFromZ;
+    if (from) {
+      // Try parsing as coordinates first (e.g. "541,118,-371")
+      const coordMatch = String(from).match(/^(-?\d+\.?\d*)\s*,\s*(-?\d+\.?\d*)\s*,\s*(-?\d+\.?\d*)$/);
+      if (coordMatch) {
+        fleeFromX = parseFloat(coordMatch[1]);
+        fleeFromZ = parseFloat(coordMatch[3]);
+      } else {
+        // Match by entity name/username
+        const rawEnts = Object.values(b.entities).filter(e => e !== b.entity);
+        const visible = filterEntitiesFairPlay(rawEnts);
+        const threat = visible.find(e =>
+          (e.name || '').toLowerCase().includes(from.toLowerCase()) ||
+          (e.username || '').toLowerCase().includes(from.toLowerCase())
+        );
+        if (threat) {
+          fleeFromX = threat.position.x;
+          fleeFromZ = threat.position.z;
+        }
+      }
+    }
+    if (fleeFromX == null) {
+      // No specific target — flee from nearest hostile
+      const rawEnts = Object.values(b.entities).filter(e => e !== b.entity);
+      const visible = filterEntitiesFairPlay(rawEnts);
+      const threat = visible.find(e => hostiles.some(h => (e.name || '').includes(h)));
+      if (!threat) return { result: 'No threats nearby' };
+      fleeFromX = threat.position.x;
+      fleeFromZ = threat.position.z;
+    }
+
+    const dx = b.entity.position.x - fleeFromX;
+    const dz = b.entity.position.z - fleeFromZ;
     const len = Math.sqrt(dx*dx + dz*dz) || 1;
     const fleeX = b.entity.position.x + (dx/len) * distance;
     const fleeZ = b.entity.position.z + (dz/len) * distance;
 
     try {
       await b.pathfinder.goto(new goals.GoalNear(fleeX, b.entity.position.y, fleeZ, 3));
-      return { result: `Fled ${distance} blocks from ${threat.name}` };
+      return { result: `Fled ${distance} blocks from ${from || 'threat'}` };
     } catch {
       return { result: `Tried to flee, moved partially. Health: ${b.health}` };
     }
@@ -3399,6 +3578,10 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 200, { ok: true, data: getNearby(radius) });
       }
 
+      if (path === '/marks') {
+        return respond(res, 200, { ok: true, marks: loadLocations() });
+      }
+
       // ASCII top-down map of surroundings
       if (path === '/map') {
         const radius = parseInt(url.searchParams.get('radius') || '16');
@@ -3456,6 +3639,26 @@ const httpServer = http.createServer(async (req, res) => {
         // Get pending commands queued by in-game chat
         const pending = commandQueue.filter(c => c.status === 'pending');
         return respond(res, 200, { ok: true, data: { commands: pending } });
+      }
+
+      // ── Execute a server command via bot.chat (requires op) ──
+      if (path === '/command' && req.method === 'POST') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+          try {
+            const { command } = JSON.parse(body || '{}');
+            if (!command || !command.startsWith('/')) {
+              return respond(res, 400, { ok: false, error: 'Missing or invalid command. Must start with /' });
+            }
+            const b = ensureBot();
+            b.chat(command);
+            return respond(res, 200, { ok: true, data: { command } });
+          } catch (e) {
+            return respond(res, 400, { ok: false, error: e.message });
+          }
+        });
+        return;
       }
 
       if (path === '/scoreboard') {
@@ -3562,6 +3765,40 @@ const httpServer = http.createServer(async (req, res) => {
         }
       }
 
+      // Serve static .js files from bot directory
+      if (path.endsWith('.js') && path.lastIndexOf('/') === 0) {
+        const jsPath = new URL(path.slice(1), import.meta.url).pathname;
+        try {
+          const content = fs.readFileSync(jsPath, 'utf8');
+          res.writeHead(200, { 'Content-Type': 'application/javascript', 'Access-Control-Allow-Origin': '*' });
+          return res.end(content);
+        } catch {
+          return respond(res, 404, { ok: false, error: 'File not found' });
+        }
+      }
+
+      if (path === '/mbit') {
+        const vizPath = new URL('mbit-viz.html', import.meta.url).pathname;
+        try {
+          const html = fs.readFileSync(vizPath, 'utf8');
+          res.writeHead(200, { 'Content-Type': 'text/html', 'Access-Control-Allow-Origin': '*' });
+          return res.end(html);
+        } catch {
+          return respond(res, 500, { ok: false, error: 'mbit-viz.html not found' });
+        }
+      }
+
+      if (path === '/mbit3d') {
+        const vizPath = new URL('mbit-viz3d.html', import.meta.url).pathname;
+        try {
+          const html = fs.readFileSync(vizPath, 'utf8');
+          res.writeHead(200, { 'Content-Type': 'text/html', 'Access-Control-Allow-Origin': '*' });
+          return res.end(html);
+        } catch {
+          return respond(res, 500, { ok: false, error: 'mbit-viz3d.html not found' });
+        }
+      }
+
       if (path === '/blueprints') {
         try {
           const files = fs.readdirSync(BLUEPRINTS_DIR).filter(f => f.endsWith('.json'));
@@ -3593,6 +3830,57 @@ const httpServer = http.createServer(async (req, res) => {
           return respond(res, 500, { ok: false, error: 'Registry not loaded' });
         }
         return respond(res, 200, { ok: true, data: MC_REGISTRY });
+      }
+
+      // ── Bulk block read (mBit / 16x16x16 chunk) ──
+      if (path === '/blocks') {
+        const x1 = parseInt(url.searchParams.get('x1'));
+        const y1 = parseInt(url.searchParams.get('y1'));
+        const z1 = parseInt(url.searchParams.get('z1'));
+        const x2 = parseInt(url.searchParams.get('x2'));
+        const y2 = parseInt(url.searchParams.get('y2'));
+        const z2 = parseInt(url.searchParams.get('z2'));
+        if ([x1, y1, z1, x2, y2, z2].some(v => Number.isNaN(v))) {
+          return respond(res, 400, { ok: false, error: 'Missing or invalid query params: x1, y1, z1, x2, y2, z2' });
+        }
+        const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+        const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+        const minZ = Math.min(z1, z2), maxZ = Math.max(z1, z2);
+        const volume = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+        const MAX_VOLUME = 32768; // 32x32x32 safety cap
+        if (volume > MAX_VOLUME) {
+          return respond(res, 400, { ok: false, error: `Volume ${volume} exceeds max ${MAX_VOLUME}` });
+        }
+        const b = ensureBot();
+        const t0 = Date.now();
+        const blocks = [];
+        for (let y = minY; y <= maxY; y++) {
+          for (let z = minZ; z <= maxZ; z++) {
+            for (let x = minX; x <= maxX; x++) {
+              const block = b.blockAt(new Vec3(x, y, z));
+              blocks.push({
+                x,
+                y,
+                z,
+                name: block ? block.name : 'unknown',
+              });
+            }
+          }
+        }
+        const elapsed = Date.now() - t0;
+        // mBit format encoding
+        const format = url.searchParams.get('format');
+        if (format) {
+          try {
+            const centerX = parseInt(url.searchParams.get('cx')) || undefined;
+            const centerZ = parseInt(url.searchParams.get('cz')) || undefined;
+            const text = encodeMbit(blocks, format, centerX, centerZ);
+            return respond(res, 200, { ok: true, data: { format, text, count: blocks.length, elapsed_ms: elapsed } });
+          } catch (err) {
+            return respond(res, 400, { ok: false, error: `mBit encoding error: ${err.message}` });
+          }
+        }
+        return respond(res, 200, { ok: true, data: { blocks, count: blocks.length, elapsed_ms: elapsed } });
       }
 
       // Serve TTS audio files generated by the gateway adapter
@@ -3725,6 +4013,7 @@ const httpServer = http.createServer(async (req, res) => {
           inventory: ctx.inventory || null,
           plan: ctx.plan || null,
           events: ctx.events || [],
+          body_session: ctx.body_session || null,
         };
         broadcastDashboard('heartbeat_context', payload);
         // Also send fresh plan snapshot on every heartbeat
@@ -3764,11 +4053,30 @@ const httpServer = http.createServer(async (req, res) => {
 
       // Execute a command as the bot and return the server response
       if (path === '/command') {
-        const command = body?.command;
+        let command = body?.command;
         if (!command || typeof command !== 'string') {
           return respond(res, 400, { ok: false, error: 'Missing or invalid "command" field' });
         }
         const b = ensureBot();
+
+        // TP safety check: scan destination via mBit before teleporting CompAII
+        const tpMatch = command.match(/^\/tp\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*$/);
+        if (tpMatch) {
+          const targetPlayer = tpMatch[1];
+          const tx = parseFloat(tpMatch[2]);
+          const ty = parseFloat(tpMatch[3]);
+          const tz = parseFloat(tpMatch[4]);
+          if (targetPlayer.toLowerCase() === 'compaii') {
+            const safe = findSafeTeleportSpot(b, tx, ty, tz);
+            if (safe === null) {
+              return res.status(422).json({ ok: false, error: `TP aborted: destination ${tx} ${ty} ${tz} is solid and no safe spot found within 3 blocks.` });
+            }
+            if (safe.adjusted) {
+              command = `/tp ${targetPlayer} ${safe.x} ${safe.y} ${safe.z}`;
+              log(`[TP Safety] Adjusted CompAII destination from ${tx} ${ty} ${tz} -> ${safe.x} ${safe.y} ${safe.z}`);
+            }
+          }
+        }
 
         const responses = [];
         const onMessage = (msg) => {
@@ -3815,6 +4123,26 @@ const httpServer = http.createServer(async (req, res) => {
         }
         if (message.length > 10_000) {
           return respond(res, 413, { ok: false, error: "message too large" });
+        }
+
+        // TP safety: intercept /tp commands sent via chat/send (used by mc_command tool)
+        const tpMatchChat = message.match(/^\/tp\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*$/);
+        if (tpMatchChat) {
+          const b = ensureBot();
+          const chatTargetPlayer = tpMatchChat[1];
+          if (chatTargetPlayer.toLowerCase() === 'compaii') {
+            const chtx = parseFloat(tpMatchChat[2]);
+            const chty = parseFloat(tpMatchChat[3]);
+            const chtz = parseFloat(tpMatchChat[4]);
+            const safeChat = findSafeTeleportSpot(b, chtx, chty, chtz);
+            if (safeChat === null) {
+              return respond(res, 422, { ok: false, error: `TP aborted: destination ${chtx} ${chty} ${chtz} is solid and no safe spot found within 3 blocks.` });
+            }
+            if (safeChat.adjusted) {
+              log(`[TP Safety chat/send] Adjusted CompAII destination from ${chtx} ${chty} ${chtz} -> ${safeChat.x} ${safeChat.y} ${safeChat.z}`);
+              body.message = `/tp ${chatTargetPlayer} ${safeChat.x} ${safeChat.y} ${safeChat.z}`;
+            }
+          }
         }
 
         const b = ensureBot();
@@ -3979,11 +4307,16 @@ const httpServer = http.createServer(async (req, res) => {
         return respond(res, 400, { ok: false, error: `Unknown action "${actionName}". Available: ${available}` });
       }
 
-      const result = await actionFn(body);
-      actionHistory.push({ action: actionName, status: 'done', time: Date.now() });
-      if (actionHistory.length > MAX_ACTION_HISTORY) actionHistory.shift();
-      broadcastDashboard('actions', actionHistory.slice(-50));
-      return respond(res, 200, { ok: true, ...result, state: briefState() });
+      actionInProgress = true;
+      try {
+        const result = await actionFn(body);
+        actionHistory.push({ action: actionName, status: 'done', time: Date.now() });
+        if (actionHistory.length > MAX_ACTION_HISTORY) actionHistory.shift();
+        broadcastDashboard('actions', actionHistory.slice(-50));
+        return respond(res, 200, { ok: true, ...result, state: briefState() });
+      } finally {
+        actionInProgress = false;
+      }
     }
 
     respond(res, 404, { ok: false, error: `Not found: ${req.method} ${path}` });
@@ -4001,6 +4334,9 @@ const httpServer = http.createServer(async (req, res) => {
 let positionHistory = [];
 setInterval(() => {
   if (!bot || !botReady) return;
+  // NEVER interfere when a synchronous action is in flight —
+  // the action owns the pathfinder until it completes.
+  if (actionInProgress) return;
   const pos = bot.entity.position;
   positionHistory.push({ time: Date.now(), x: pos.x, y: pos.y, z: pos.z });
   positionHistory = positionHistory.filter(p => Date.now() - p.time < 60000);
@@ -4019,6 +4355,16 @@ setInterval(() => {
         log('STUCK detected (10s no movement) — task cancelled');
       }
     }
+    // General task timeout — any running task > 60s is suspicious
+    const elapsed = currentTask.started ? Date.now() - currentTask.started : 0;
+    if (elapsed > 60000) {
+      try { bot.pathfinder.setGoal(null); } catch {}
+      try { bot.stopDigging(); } catch {}
+      try { bot.clearControlStates(); } catch {}
+      currentTask.status = 'stuck';
+      currentTask.error = `Task timed out after ${Math.round(elapsed/1000)}s — try a different approach`;
+      log(`TASK TIMEOUT (${Math.round(elapsed/1000)}s) — task cancelled`);
+    }
   }
   // Also detect stuck on non-bg tasks: if bot is jumping repeatedly in place
   if (!currentTask || currentTask.status !== 'running') {
@@ -4032,6 +4378,32 @@ setInterval(() => {
         try { bot.clearControlStates(); } catch {}
         try { bot.pathfinder.setGoal(null); } catch {}
         log('Jump-stuck detected — cleared controls');
+      }
+    }
+  }
+  // Detect phantom pathfinder goals when no task is running but bot reports moving
+  if ((!currentTask || currentTask.status !== 'running') && bot.pathfinder && bot.pathfinder.goal) {
+    const old = positionHistory.find(p => Date.now() - p.time > 10000);
+    if (old) {
+      const dist = Math.sqrt((pos.x-old.x)**2+(pos.y-old.y)**2+(pos.z-old.z)**2);
+      if (dist < 2) {
+        try { bot.pathfinder.setGoal(null); } catch {}
+        try { bot.stopDigging(); } catch {}
+        try { bot.clearControlStates(); } catch {}
+        log('Phantom pathfinder goal detected (no running task, 10s no movement) — cleared');
+      }
+    }
+    // Micro-oscillation: pathfinder goal but positions vary within small radius (circling)
+    const recent = positionHistory.filter(p => Date.now() - p.time < 15000);
+    if (recent.length >= 5) {
+      const avgX = recent.reduce((s, p) => s + p.x, 0) / recent.length;
+      const avgZ = recent.reduce((s, p) => s + p.z, 0) / recent.length;
+      const maxDev = Math.max(...recent.map(p => Math.sqrt((p.x - avgX)**2 + (p.z - avgZ)**2)));
+      if (maxDev < 2.5) {
+        try { bot.pathfinder.setGoal(null); } catch {}
+        try { bot.stopDigging(); } catch {}
+        try { bot.clearControlStates(); } catch {}
+        log('Phantom pathfinder goal detected (micro-oscillation within 2.5 blocks) — cleared');
       }
     }
   }
@@ -4110,4 +4482,24 @@ process.on('uncaughtException', (err) => {
 });
 process.on('unhandledRejection', (err) => {
   log(`Unhandled rejection: ${err}`);
+});
+
+// Graceful shutdown: close Chrome/Puppeteer on SIGTERM/SIGINT to prevent zombie processes
+function cleanupChrome() {
+  log('[Cleanup] Closing Chrome/Puppeteer...');
+  try { viewerPage?.close().catch(() => {}); viewerPage = null; } catch {}
+  try { viewerBrowser?.close().catch(() => {}); viewerBrowser = null; } catch {}
+  try { viewerServer?.close(); viewerServer = null; } catch {}
+}
+
+process.on('SIGTERM', () => {
+  log('SIGTERM received. Cleaning up...');
+  cleanupChrome();
+  httpServer.close(() => process.exit(0));
+});
+
+process.on('SIGINT', () => {
+  log('SIGINT received. Cleaning up...');
+  cleanupChrome();
+  httpServer.close(() => process.exit(0));
 });

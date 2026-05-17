@@ -495,12 +495,7 @@ def start_agent(
     max_chat_chars: int | None = None,
     immortal: bool = False,
 ) -> int:
-    """Start the agent loop. Returns PID.
-
-    Launches agent_loop.py (Autonomía Corporal): plan-driven execution
-    via Gemma-Andy when a plan exists, idle heartbeat injection otherwise.
-    Finite-state controller, machine-checkable verification.
-    """
+    """Start the agent loop for a cast-isolated agent. Returns PID."""
     from agents.workspace import get_agent_venv_python
 
     lf = log_file(cast_name, agent_name, "agent")
@@ -542,6 +537,61 @@ def start_agent(
     )
     write_pid(cast_name, agent_name, "agent", proc.pid)
     log(f"Agent {agent_name} started (PID {proc.pid})", cast_name)
+    return proc.pid
+
+
+def start_local_agent_loop(
+    cast_name: str,
+    agent_name: str,
+    port: int,
+    hermes_home: str = "~/.hermes",
+    interval: int = 7,
+    max_chat_chars: int | None = None,
+    immortal: bool = False,
+) -> int:
+    """Start the agent loop for a local (existing-profile) agent. Returns PID.
+
+    Unlike start_agent(), this uses the deploy-target venv and the
+    agent's existing HERMES_HOME instead of an isolated workspace.
+    """
+    lf = log_file(cast_name, agent_name, "agent")
+    out = open(lf, "a")
+
+    # Use the deploy target venv (shared code)
+    deploy_venv_python = str(Path.home() / ".hermes" / "hermes-agent" / "venv" / "bin" / "python")
+    loop_script = str(SCRIPT_DIR / "agent_loop.py")
+
+    standby_file = str(get_pid_dir(cast_name) / f"{agent_name}_standby")
+    hermes_home_path = str(Path(hermes_home).expanduser())
+
+    env = {
+        **os.environ,
+        "HERMES_HOME": hermes_home_path,
+        "MC_API_URL": f"http://localhost:{port}",
+        "MC_USERNAME": agent_name,
+        "STANDBY_FILE": standby_file,
+        "MC_KNOWN_BOTS": _get_all_known_bots(),
+        "HERMES_SESSION_PLATFORM": "cli",
+        "MC_METRICS_CAST": cast_name,
+        "HERMES_MAX_ITERATIONS": "6",
+        "HERMES_TURN_TIMEOUT_SECONDS": "45",
+    }
+    if max_chat_chars:
+        env["MC_MAX_CHAT_CHARS"] = str(max_chat_chars)
+
+    if immortal:
+        env["DAEMON_GUARDIAN"] = "1"
+
+    log(f"Starting local agent loop for {agent_name} (interval={interval}s, HERMES_HOME={hermes_home_path})...", cast_name)
+    proc = subprocess.Popen(
+        [deploy_venv_python, loop_script, "--interval", str(interval)],
+        env=env,
+        stdout=out,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+    )
+    write_pid(cast_name, agent_name, "agent", proc.pid)
+    log(f"Local agent {agent_name} loop started (PID {proc.pid})", cast_name)
     return proc.pid
 
 
@@ -590,12 +640,45 @@ def cmd_start(cast_name: str, cast: dict, mc_host: str, mc_port: int):
     for agent in agents:
         name = agent["name"]
         port = agent["port"]
+        agent_type = agent.get("type", "cast")
 
         # Skip if already running
         bot_pid = read_pid(cast_name, name, "bot")
         agent_pid = read_pid(cast_name, name, "agent")
         if bot_pid and is_alive(bot_pid) and agent_pid and is_alive(agent_pid):
             log(f"{name} already running (bot {bot_pid}, agent {agent_pid})", cast_name)
+            continue
+
+        if agent_type == "local":
+            # Local agent: already exists as a Hermes profile.
+            # Don't create workspace, don't start gateway.
+            # Just configure env and start the bot.
+            from agents.workspace import configure_local_agent_env
+
+            hermes_home = agent.get("hermes_home", "~/.hermes")
+            hermes_home_path = Path(hermes_home).expanduser()
+            configure_local_agent_env(
+                agent_name=name,
+                port=port,
+                hermes_home=hermes_home,
+                cast_name=cast_name,
+            )
+
+            # Start bot
+            workspace_dir = str(hermes_home_path)
+            start_bot(cast_name, name, port, mc_host, mc_port, workspace_dir, agent.get("bot_config"))
+
+            # Optional agent_loop for local agents (e.g. for debugging)
+            if agent.get("agent_loop", False):
+                max_chat_chars = agent.get("max_chat_chars")
+                start_local_agent_loop(
+                    cast_name, name, port, hermes_home=hermes_home,
+                    max_chat_chars=max_chat_chars,
+                    immortal=agent.get("immortal", False),
+                )
+
+            log(f"Local agent '{name}' configured (bot{' + agent_loop' if agent.get('agent_loop') else ''})", cast_name)
+            time.sleep(1)
             continue
 
         # 1. Bootstrap per-agent workspace with its own gateway
@@ -711,19 +794,39 @@ You don't need to do anything for this — it happens automatically.
 def cmd_status(cast_name: str, cast: dict):
     from agents.workspace import gateway_is_running
 
+    def default_gateway_is_running() -> bool:
+        try:
+            return subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", "hermes-gateway.service"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+        except Exception:
+            return False
+
     agents = cast.get("agents", [])
     print(f"\n{'Agent':<12} {'Bot PID':<10} {'Bot OK':<8} {'Agent PID':<10} {'Agent OK':<8} {'Gateway':<10}")
     print("-" * 70)
     all_ok = True
     for agent in agents:
         name = agent["name"]
+        agent_type = agent.get("type", "cast")
         bot_pid = read_pid(cast_name, name, "bot")
         agent_pid = read_pid(cast_name, name, "agent")
         bot_ok = "yes" if bot_pid and is_alive(bot_pid) else "NO"
         agent_ok = "yes" if agent_pid and is_alive(agent_pid) else "NO"
-        gw_ok = "yes" if gateway_is_running(name) else "NO"
-        if bot_ok == "NO" or agent_ok == "NO" or gw_ok == "NO":
-            all_ok = False
+        if agent_type == "local":
+            # Local agents reuse an existing Hermes home/profile. They do not
+            # have a hermes-gateway@<name> service; when the default gateway is
+            # active, report that explicitly instead of marking lab unhealthy.
+            gw_ok = "default" if default_gateway_is_running() else "N/A"
+            if bot_ok == "NO" or agent_ok == "NO":
+                all_ok = False
+        else:
+            gw_ok = "yes" if gateway_is_running(name) else "NO"
+            if bot_ok == "NO" or agent_ok == "NO" or gw_ok == "NO":
+                all_ok = False
         print(f"{name:<12} {str(bot_pid or '-'):<10} {bot_ok:<8} {str(agent_pid or '-'):<10} {agent_ok:<8} {gw_ok:<10}")
     print()
     if all_ok:
@@ -889,6 +992,7 @@ def cmd_daemon(cast_name: str, cast: dict, mc_host: str, mc_port: int):
 
     log(f"Daemon mode for '{cast_name}' started. Press Ctrl+C to stop.", cast_name)
     running = True
+    restart_tracker = {}  # name -> [(timestamp, count)]
 
     def handle_sigint(signum, frame):
         nonlocal running
@@ -904,13 +1008,56 @@ def cmd_daemon(cast_name: str, cast: dict, mc_host: str, mc_port: int):
                 break
             name = agent["name"]
             port = agent["port"]
+            agent_type = agent.get("type", "cast")
             safe_name = name.lower().replace(" ", "-")
-            agent_workspace = Path.home() / "agents" / safe_name
 
             bot_pid = read_pid(cast_name, name, "bot")
             agent_pid = read_pid(cast_name, name, "agent")
             bot_alive = bot_pid and is_alive(bot_pid)
             agent_alive = agent_pid and is_alive(agent_pid)
+
+            if agent_type == "local":
+                # Local agent: use existing profile, no isolated workspace
+                hermes_home = agent.get("hermes_home", "~/.hermes")
+                hermes_home_path = Path(hermes_home).expanduser()
+
+                if not bot_alive:
+                    if bot_pid:
+                        remove_pid(cast_name, name, "bot")
+                    log(f"Bot {name} down, restarting...", cast_name)
+                    try:
+                        workspace_dir = str(hermes_home_path)
+                        start_bot(cast_name, name, port, mc_host, mc_port, workspace_dir, agent.get("bot_config"))
+                    except SystemExit:
+                        pass
+
+                if agent.get("agent_loop", False) and not agent_alive:
+                    if agent_pid:
+                        remove_pid(cast_name, name, "agent")
+                    now = time.time()
+                    tracker = restart_tracker.setdefault(name, {"count": 0, "first": now, "alerted": False})
+                    if now - tracker["first"] > 300:
+                        tracker["count"] = 0
+                        tracker["first"] = now
+                        tracker["alerted"] = False
+                    tracker["count"] += 1
+                    if tracker["count"] > 3 and not tracker["alerted"]:
+                        tracker["alerted"] = True
+                        log(f"ALERT: Agent {name} has crashed {tracker['count']} times in 5min. Stopping auto-restart.", cast_name)
+                        continue
+                    if tracker["count"] <= 3:
+                        log(f"Agent {name} down (crash #{tracker['count']}), restarting...", cast_name)
+                        try:
+                            start_local_agent_loop(
+                                cast_name, name, port, hermes_home=hermes_home,
+                                immortal=agent.get("immortal", False),
+                            )
+                        except SystemExit:
+                            pass
+                        time.sleep(5)
+                continue
+
+            agent_workspace = Path.home() / "agents" / safe_name
 
             if not bot_alive:
                 if bot_pid:
@@ -925,12 +1072,26 @@ def cmd_daemon(cast_name: str, cast: dict, mc_host: str, mc_port: int):
             if not agent_alive:
                 if agent_pid:
                     remove_pid(cast_name, name, "agent")
-                log(f"Agent {name} down, restarting...", cast_name)
-                try:
-                    start_agent(cast_name, name, port, immortal=agent.get("immortal", False))
-                except SystemExit:
-                    pass
-                time.sleep(5)
+                # Smart restart tracking: if an agent crashes >3 times in 5 min,
+                # stop restarting and log alert instead of looping forever.
+                now = time.time()
+                tracker = restart_tracker.setdefault(name, {"count": 0, "first": now, "alerted": False})
+                if now - tracker["first"] > 300:
+                    tracker["count"] = 0
+                    tracker["first"] = now
+                    tracker["alerted"] = False
+                tracker["count"] += 1
+                if tracker["count"] > 3 and not tracker["alerted"]:
+                    tracker["alerted"] = True
+                    log(f"ALERT: Agent {name} has crashed {tracker['count']} times in 5min. Stopping auto-restart. Check logs.", cast_name)
+                    continue
+                if tracker["count"] <= 3:
+                    log(f"Agent {name} down (crash #{tracker['count']}), restarting...", cast_name)
+                    try:
+                        start_agent(cast_name, name, port, immortal=agent.get("immortal", False))
+                    except SystemExit:
+                        pass
+                    time.sleep(5)
 
         # Sleep 60s in 1s increments for responsive shutdown
         for _ in range(60):

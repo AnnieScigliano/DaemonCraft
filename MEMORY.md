@@ -1,5 +1,132 @@
 # DaemonCraft Project Memory
 
+## Current Snapshot — 2026-05-16 (lab/default gateway/Gemma-Andy)
+
+### Decision Architecture — What to use when (from benchmark session)
+
+Based on 45-iteration benchmark today with lab-v1 experiments against our world:
+
+| Task type | Best approach | Why |
+|-----------|--------------|-----|
+| **Navigation** (come, follow, goto) | `embodied_plan` + narrow `allowed_tools` | "ven aca" → goto works. verbose+constraints → follow surgical. Without constraints, model adds clutter (mine_blocks, craft_item). |
+| **Building** (place, fill) | `embodied_plan` AFTER `setup` clears floor | dead_bush/leaf_litter blocks placement. `clear_area` in experiment setup fixes it. `hermes_style` English intents cleanest. Explicit inventory mention CONFUSES. |
+| **Recovery** (stuck, missing_material) | `embodied_plan` + `previous_error` | stuck→goto recovery works 100%. `recovery_naive_retry` mitigation fires correctly. Recovery generalization solid (17/18 on 008/009). |
+| **Fallback** (Andy unavailable/confused) | `mc_*` direct tools (Path 0) | When Gemma emits clutter or times out, use direct mc_move, mc_build, mc_mine. |
+| **Verification** (before/after) | `mc_bit(format='full')` small volume | 4×4×4 full grid for exact diff. mBit context now injected into world_state. |
+| **Spatial awareness** | `mc_bit(format='binary')` before navigation | Checks walkability. Use `surface` before building. `rows` for escape direction. |
+
+**Key patterns:**
+- Spanish terse intents ("ven aca", "seguime NicoElViejoGamer") work but produce clutter with wide tools
+- Narrow `allowed_tools` = clean single-purpose plans; wide = creative but noisy
+- `hermes_style` English intents most reliable
+- Explicit inventory mentions ("tenés terracotta(60)") confuse Gemma-Andy — model checks inventory instead of acting
+- Recovery with `previous_error` is solid, especially `stuck` → replan
+- `place_block` now validates materialization post-placement (commit 249a024)
+- Setup phase with `clear_area` + `give_items` is essential for building experiments
+
+**Player:** NicoElViejoGamer (full username, not "Nico")
+
+## Session Summary — 2026-05-16 (CompAII deepseek-v4-pro)
+
+### Bugs Fixed (5 commits in feat/canonical-loop)
+
+| Bug | Commit | Root cause | Fix |
+|-----|--------|-----------|-----|
+| Pathfinder race condition | `3819b10` | Watchdog canceled in-flight goals | `actionInProgress` guard |
+| Dispatcher no tool filter | `3819b10` | Gemma generated tools outside allowlist | `allowedTools` enforcement in dispatch() |
+| move_away broken | `3819b10` | `flee()` couldn't parse coordinate strings | Parse "x,y,z" as from target |
+| mine_block self-burial | `60172b0` + `e168e97` | Bot mines at same Y level, falls in | (a) top-first Y-descending sort (b) filter blocks at/below feet (c) pre-dig safety check |
+| equip_item policy failure | `3819b10` | craft_item outside allowed set | Dispatcher enforcement |
+
+### mBit Perception System — IMPLEMENTED
+
+| Component | File | Status |
+|-----------|------|--------|
+| Block→char dictionary | `agents/bot/lib/mbit.js` | ✅ 80+ mappings, 5 formats |
+| GET /blocks endpoint | `agents/bot/server.js` | ✅ Miki + CompAII, ~1ms/volume |
+| Format encoding in endpoint | `agents/bot/server.js` | ✅ `?format=binary\|columns\|rows\|surface\|full` |
+| Hermes tool | `tools/mc_bit_tool.py` (hermes-agent feat/daemoncraft) | ✅ registered |
+| 2D visualizer | `agents/bot/mbit-viz.html` → `/mbit` | ✅ grid + Y-slider + chars/blocks |
+| 3D visualizer | `agents/bot/mbit-viz3d.html` → `/mbit3d` | ✅ Three.js local + chars/blocks/wireframe |
+| WebSocket real-time | server.js blockUpdate → WS broadcast | ✅ no polling |
+| Delta detection | lastText cache in both viz | ✅ skip re-render on no change |
+| Follow-bot default | both viz | ✅ checked by default |
+
+**Visualizers:** `http://localhost:3003/mbit` (2D grid) and `http://localhost:3003/mbit3d` (3D wireframe)
+
+### Architecture Docs Ingested (Mariano's private repo)
+
+All in `~/wiki/projects/DaemonCraft/architecture/`:
+- mariano-CLAUDE.md (architecture split: Hermes/Gemma-Andy/Guardian/Mineflayer)
+- mariano-integration-guide.md (Path B canonical, 68 tools schema)
+- mariano-hermes_policy.py (5-layer policy reference)
+- mariano-PLAN.md (DaemonCraft master plan)
+- mariano-handoff.md (debug sprint 2026-05-15)
+- mariano-hackathon-plan.md
+- mariano-integration-options.md
+- mariano-ollama-usage.md
+- mariano-pitch.md
+- mariano-tools-pending.md
+
+### Architecture Diagram
+
+`~/Projects/DaemonCraft/architecture-diagram.html` — Full SVG of HermesCraft stack (live in browser)
+
+### Tier-1 Experiment Status
+
+8/8 variant types functional with policy_mode="auto". Matches Mariano/Fede pattern:
+- Embodied: follow, goto, equip, mine_block, mark_and_return ✅
+- Upstream: ambiguous, out_of_scope ✅
+- Gap: mine_block in mesa biome requires walking to terrain edge (terracotta below surface)
+
+## mBit Integration Plan
+
+**Next Kanban card:** mBit integration into CompAII decision pattern.
+See card for full spec. Three layers:
+1. Pre-action verification (mc_bit before spatial tools)
+2. Inject into Gemma-Andy world_state (format chosen by policy layer)
+3. Verify loop (perceive→act→perceive→diff)
+
+## mBit Perception System
+
+**Status:** Library + endpoint + Hermes tool implemented. Pending: integration into decision loop.
+
+- `agents/bot/lib/mbit.js` — 80+ block→char mappings, 5 format encoders (binary/columns/rows/surface/full)
+- `GET /blocks?format=binary|columns|rows|surface|full` — bot endpoint, tested ~1ms for small volumes
+- `mc_bit` Hermes tool — queries bot and returns text-native spatial representation
+- Wiki: `~/wiki/projects/DaemonCraft/mbit/` (index, architecture diagram, Grok research)
+- Kanban: `t_1a4a30b8` (review), `t_dc1f53fd` (endpoint), `t_c8090e58` (edge cases), `t_d8ff3766` (testing)
+- Known gaps: semantic/region abstraction, format selection policy (Geppetto review)
+- Verify loop: perceive→act→perceive→diff (not yet implemented)
+
+**Runtime ground truth:**
+- Active repo branch: `feat/canonical-loop`.
+- Active cast: `lab` via `~/.config/daemoncraft/cast.conf`.
+- `daemoncraft.service` is the Minecraft server; `daemoncraft-cast.service` manages the single local CompAII bot on `http://localhost:3003`.
+- CompAII is a `type: local` agent using existing `HERMES_HOME=/home/nicolas/.hermes`; no isolated `~/agents/compaii` workspace.
+- The default Hermes gateway is now the canonical gateway for this lab loop: `hermes-gateway.service` runs from `~/.hermes/hermes-agent`, connects to Telegram and to DaemonCraft (`platforms.daemoncraft.extra.bot_api_url=http://localhost:3003`, `bot_username=CompAII`).
+- `hermes-gateway@steve.service` and `hermes-gateway@gandy.service` are stopped and disabled while `CAST=lab` is active; those services target stale ports `:3001`/`:3002` and create reconnect noise.
+- `embodied-service.service` runs Path B on `:7790` with `BOT_API_URL=http://localhost:3003`, `OLLAMA_URL=http://10.10.20.1:11434`, and model `gemma-andy:e4b-v2-2-3-q8_0`.
+
+**Current session objective:** use CompAII's own Minecraft bot as the controlled laboratory body to understand the full loop end-to-end with maximum agency:
+`Telegram/default Hermes gateway -> DaemonCraft platform adapter -> CompAII world session -> mc_* tools / embodied_plan -> bot/server.js -> Minecraft`.
+
+**Architecture rule:** no blind autonomous split-brain. Path 0 (Hermes direct `mc_*` tools) remains the reliable fallback/control path. Path B (Hermes delegates to Gemma-Andy through `embodied_plan` / embodied-service) is introduced only for measured, policy-filtered body primitives.
+
+**Gemma-Andy source state considered for this session:**
+- Mariano repo: `https://github.com/Mar-IA-no/deamoncraft-gemma4-andy`, default branch `main`, latest observed commit `ecc1fd57` (`Polish public contest documentation`, pushed 2026-05-15T23:48:35Z).
+- The repo documents `gemma-andy:e4b-v2-2-3-q8_0` as a local/Ollama Gemma 4 E4B-it LoRA body orchestrator for Mineflayer.
+- Reference policy: 5 Hermes-side layers before invoking Gemma-Andy — scope filter, ambiguity detection, surface normalization, multi-step decomposition, and narrow `allowed_tools` per intent category.
+- Contest/debug result framing: the system solved the Tier-1 critical subset 45/45: 35 embodied executions by Gemma-Andy, 10 handled upstream by Hermes without invoking Gemma. Treat this as roughly “80% Gemma after policy + 20% Hermes upstream handling,” not as raw Gemma reliability.
+- Critical integration lesson from Mariano/Fede: the loop breaks when Hermes sends raw Spanish/colloquial/vague intents or wide tool palettes to Gemma. Gemma-Andy must receive compact English imperative body commands, canonical Minecraft names preserved, inline conditions/fallbacks, 17-field-ish world_state, and narrow per-category `allowed_tools`.
+- Local gap as of this snapshot: `embodied-service` is mostly aligned (user-only Ollama call, schema filtering, fail-fast dispatch), but the live Hermes `embodied_plan` tool does not yet implement Mariano’s upstream policy wrapper. Import target: policy wrapper before POST `/intent`; heartbeat scan should use perception-only tools or deterministic state injection.
+- Policy import audit note: `/home/nicolas/wiki/projects/DaemonCraft/notes/gemma-andy-policy-import-audit-2026-05-16.md`.
+- Do not oversell unresolved areas: schema v2 coverage, recovery with `previous_error`, `pickup_item`/auto-pickup, `pillar_up`/place timing, food-state edge cases, semantic runner checks, and future v2.2.4 dataset rebalance.
+
+**Local documents ingested for this session:**
+- `/home/nicolas/Downloads/GOOGLE_SUBMISSION_PACK_kaggle-gallery.md` — Kaggle submission structure, media gallery, and narrative/technical architecture framing.
+- `/home/nicolas/Downloads/HERMES_GEMMA_DEBUG_HANDOFF_2026-05-15.md` — sprint handoff: why Hermes remains narrative/policy head while Gemma-Andy absorbs only measured embodied primitives.
+
 ## CRITICAL: Systemd Service Management
 
 This project runs as a **systemd user service** (`daemoncraft.service`).
@@ -41,6 +168,91 @@ systemctl --user restart daemoncraft-cast.service
 Available casts: `landfolk`, `civilization`, `companion`, `rolemaster`
 
 Service file: `/home/nicolas/.config/systemd/user/daemoncraft-cast.service`
+
+### CompAII Bot Service (Laboratory Mode)
+
+CompAII operates in **laboratory mode**: the bot is managed by `daemoncraft-cast.service` (`CAST=lab`) and the default Hermes gateway (`hermes-gateway.service`) is wired to its Bot API on `:3003`. CLI/manual `mc_*` control remains available, but the active lab loop now uses the default gateway so Telegram, DaemonCraft WS heartbeats, and direct tool control exercise the same body.
+
+| Service | Purpose | Port | Status |
+|---|---|---|---|
+| `daemoncraft.service` | Minecraft server | 25565 | Active |
+| `daemoncraft-cast.service` | Lab cast launcher | bot :3003 | Active (`CAST=lab`) |
+| `hermes-gateway.service` | Default Hermes gateway (Telegram + DaemonCraft) | WS to :3003 | Active |
+| `embodied-service.service` | Gemma-Andy Path B bridge | 7790 -> bot :3003 | Active |
+| `hermes-gateway@steve/gandy.service` | Old per-agent gateways | :3001/:3002 | Stopped + disabled in lab |
+
+**Commands:**
+```bash
+systemctl --user status daemoncraft-cast.service
+systemctl --user restart daemoncraft-cast.service
+journalctl --user -u daemoncraft-cast.service -f
+```
+
+**Config:** `~/Projects/DaemonCraft/agents/casts/lab.yaml`
+**API:** `http://localhost:3003`
+**Username:** `CompAII`
+
+**Env vars in `~/.hermes/.env`:**
+```
+MC_API_URL=http://localhost:3003
+EMBODIED_SERVICE_URL=http://localhost:7790
+MC_USERNAME=CompAII
+```
+
+### Cast `lab` (Laboratory Mode)
+
+The active cast is `lab` (configured in `~/.config/daemoncraft/cast.conf`). It runs a single local agent:
+
+```yaml
+agents:
+  - name: CompAII
+    type: local
+    hermes_home: ~/.hermes
+    port: 3003
+    agent_loop: true   # Enabled for debugging
+```
+
+**Processes managed by the cast:**
+| Process | Description |
+|---|---|
+| `node server.js` | Bot (Mineflayer API on :3003) |
+| `python agent_loop.py` | Autonomous heartbeat loop (interval=7s) |
+
+The `agent_loop` is **optional** for local agents (`agent_loop: false` by default). Set to `true` only when debugging autonomous behavior.
+
+**Previous standalone bot service** (`daemoncraft-bot-compaii.service`) has been disabled — the cast now manages both bot and agent_loop.
+
+## Agent Types in Casts: `cast` vs `local`
+
+The cast system supports two agent types:
+
+| Type | Use case | Workspace | Gateway | Bot | Agent loop |
+|---|---|---|---|---|---|
+| `cast` (default) | Isolated agents with their own config, memory, and autonomy | `~/agents/<name>/` | `hermes-gateway@<name>.service` | Yes | `agent_loop.py` |
+| `local` | Agents that already exist as Hermes profiles (e.g. `compaii`, `riqui`) | None — uses existing `HERMES_HOME` | None — uses existing gateway | Yes | None — controlled by user |
+
+### `type: local` agent
+
+For agents that already live in the system as default Hermes profiles. The cast only:
+1. Configures `MC_API_URL`, `MC_USERNAME`, `EMBODIED_SERVICE_URL` in the profile's `.env`
+2. Starts the bot server (`node server.js`)
+3. Does NOT create workspace, gateway, or agent_loop
+
+**Example cast config:**
+```yaml
+agents:
+  - name: CompAII
+    type: local
+    hermes_home: ~/.hermes
+    port: 3003
+    bot_config:
+      minecraft:
+        host: localhost
+        port: 25565
+        auth: offline
+```
+
+**Implementation:** `configure_local_agent_env()` in `agents/workspace.py`
 
 ## Hermes Agent Integration — Development Workflow
 
@@ -266,6 +478,14 @@ The agent loop is **event-driven** via WebSocket:
 
 ### Common Failure Modes
 
+### Bot API Inconsistencies (Known Bugs)
+
+| Endpoint | Field Missing | Workaround |
+|----------|--------------|------------|
+| `/nearby` | `entities[].name` for players | Cross-reference with `/status` (`nearbyPlayers[].name`) or `/scene` (`visible_entities[].type`) |
+
+**Verified:** 2026-05-15 — `/nearby` returns `{"type": "player", "kind": "player", ...}` but omits `name`. `/status` and `/scene` include the username. This forces tools to fall back to secondary endpoints for player identification.
+
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | Dashboard shows "waiting for agent turns..." | Agent crashed, hanging, or duplicate agents | Check `ps aux | grep agent_loop`, kill duplicates, `update` |
@@ -446,7 +666,7 @@ Still uses the same JSON schema:
 ## Player Notes
 
 - **Siqui** is a human player (IP 10.10.20.158), not a bot. Connecting via VPN.
-- **NicoElViejoGamer** is a human player.
+- **NicoElViejoGamer** is the human player. Use this exact username for mc_move follow, mc_chat whisper, and any player-targeted commands. (Not "Nico" — the server entity uses the full username.)
 
 ## Agent Architecture (Native Hermes Profiles)
 
@@ -946,8 +1166,6 @@ Mineflayer-pathfinder v2.4.5 has a bug where `allowSprinting = true` causes the 
 - The `claude` binary in `~/.npm-global/bin/` may differ from the one in `~/.local/bin/` (check `which claude`). Ensure PATH priority if there are conflicts.
 - Do NOT pipe large diffs via stdin to `claude -p` without `--dangerously-skip-permissions` or the tool approval prompts will hang the subprocess.
 
----
-
 ## CRITICAL: Template Backport Rule (2026-05-10)
 
 **NEVER make runtime-only changes to bots.** Every change — whether to config, SOUL, behavior, tools, env vars — MUST be backported to the source templates:
@@ -960,6 +1178,22 @@ Mineflayer-pathfinder v2.4.5 has a bug where `allowSprinting = true` causes the 
 | `Hermes config (~/.hermes/config.yaml)` | If DaemonCraft-specific, `workspace.py` |
 
 Without backporting, `daemoncraft.py update companion` wipes and regenerates workspaces from templates, losing ALL runtime changes. This caused repeated regressions on 2026-05-10.
+
+## DaemonCraft Canonical Architecture Notes
+
+### CompAII Role
+CompAII = "guardian del loop" (end-to-end monitoring). Expected to proactively watch bots, agent loops, embodied service, plans, detect anomalies, and take corrective action without being asked.
+
+### Gemma-Andy Architecture (from Mariano's INTEGRATION_OPTIONS.md)
+- Embodied service must be FAIL-FAST on first tool_call failure
+- Consumer (Hermes agent_loop.py) handles retry via previous_error
+- Two-tier recovery: Tier 2a = deterministic synthesis (recovery_candidates.py) for place_block SEARCH failures; Tier 2b = previous_error model recovery for cases where Gemma-Andy CAN replan (goto stuck, etc.)
+
+### Terminology Debt
+`agent_loop.py` still accepts `--profile` argument, but this is pre-migration terminology from when agents shared a Hermes environment. Each agent now has its own isolated `~/agents/<name>/` workspace. `--profile` should be considered deprecated. If we see it in new tooling or docs, it's a signal of legacy code or missed migration.
+
+### Dispatcher Behavior
+compaii tasks in `triage` for safety — ready auto-spawns. Verified 2026-05-08: compaii ready tasks were NOT auto-dispatched (mechanism TBD).
 
 ## Multi-Agent Debugging & Ghost Process Hygiene (2026-05-11)
 
@@ -1035,7 +1269,148 @@ OpenGL renderer: NVIDIA GeForce RTX 2060/PCIe/SSE2
 
 ---
 
-## macOS Local Development Notes
+## Current Session State — 2026-05-14 (feat/canonical-loop)
+
+### What we built today
+
+**DaemonCraft repo (branch `feat/canonical-loop`):**
+- `agents/agent_loop.py` — reescrito: heartbeat cada ~28s, guardian loop, hazard detection, wake_steve con cooldown, body_session compuesto, sin planes persistentes, sin daemon_guardian
+- `agents/bot/server.js` — agregado `isInWater`, phantom goal timeout (>60s), detector de micro-oscilaciones, body_session en payload
+- `agents/embodied-service/lib/world_state.js` — trim campos no canónicos (remembered_places, target_positions, player_health, /marks)
+- `agents/embodied-service/profile-templates/daemoncraft-base.SOUL.md` — sincronizado con SOUL deployado
+
+**Hermes-agent repo (branch `feat/daemoncraft`, mergeado a `main`):**
+- `gateway/platforms/daemoncraft.py` — idle heartbeats wake up agent cada 90s (throttle 30s → 90s) para dar tiempo de completar acciones
+
+### Problem found & fixed: Steve scan loop
+
+Steve estaba en loop infinito de `scan_nearby` en cada heartbeat. Causa raíz: tenía una **memoria envenenada** en `~/agents/steve/agent-memory/state/DIALOGUE-HANDOFF.daemoncraft.md` y sesiones JSON que decían “esperar mensaje de jugador” — memoria de pruebas anteriores que prevalecía sobre el SOUL.
+
+**Fix aplicado:**
+1. Borrado DIALOGUE-HANDOFF.daemoncraft.md y todas las sesiones JSON de Steve
+2. Borradas sesiones de SQLite (DELETE FROM sessions/messages WHERE id LIKE '20260514_%')
+3. Verificado que HMK library.db no tenía memorias envenenadas
+4. SOUL.md actualizado con:
+   - “Heartbeat is NOT a loop to stop — it is your sensory system”
+   - Prohibición de scan_nearby repetido (máximo 1 cada 3 min)
+   - Objetivos idle concretos: oak logs → crafting table → stone pickaxe → shelter → explore
+5. Sincronizado a gAndy y al template
+6. Gateway reiniciado con sesión limpia (PID 3226200)
+
+### Estado actual de servicios (verificar mañana)
+
+| Servicio | Estado | Notas |
+|----------|--------|-------|
+| daemoncraft-cast.service | active | Steve + gAndy corriendo |
+| hermes-gateway@steve | active (PID 3226200) | Sesión limpia recién reiniciada |
+| hermes-gateway@gandy | active | Throttle 90s también aplica |
+| embodied-service.service | active | Puerto 7790 |
+
+### Próximo paso a verificar mañana
+
+Steve acaba de empezar sesión limpia con el SOUL nuevo. Necesitamos confirmar que:
+1. Recibe heartbeat idle como “context” (no wake_up) hasta que pasen 90s
+2. Al recibir wake_up, NO escanea repetidamente
+3. Usa el objetivo idle concreto (ej: “Find and mine oak logs”)
+4. Completa la acción en lugar de quedarse quieto o escanear
+
+Si sigue con problemas, considerar:
+- Agregar `inventory_summary` al body_session (oak_log count, etc.)
+- Hacer que agent_loop guarde un `current_goal` persistente entre heartbeats
+- Reducir aún más la frecuencia de wake_up si 90s sigue siendo muy agresivo
+
+---
+
+## Current Session State — 2026-05-16 (feat/canonical-loop)
+
+### What we built today
+
+**Canonical bot spawn architecture for local agents:**
+
+Implemented `type: local` support in casts for agents that already exist as Hermes profiles (e.g. CompAII). The cast only configures env vars and starts the bot — no isolated workspace, no new gateway, no agent_loop unless explicitly requested.
+
+**Changes in DaemonCraft repo (branch `feat/canonical-loop`):**
+
+| File | Change |
+|---|---|
+| `agents/daemoncraft.py` | `type: local` detection in `cmd_start()` and `cmd_daemon()`; new `start_local_agent_loop()` for optional autonomous loop; separate restart logic for local vs cast agents |
+| `agents/workspace.py` | New `configure_local_agent_env()` — writes `MC_API_URL`, `EMBODIED_SERVICE_URL`, `MC_USERNAME` to profile's `.env` |
+| `agents/casts/lab.yaml` | New cast: single local agent (CompAII) with `agent_loop: true` |
+| `MEMORY.md` | This section + updated service table + agent type documentation |
+
+**Commits:**
+- `feat: support type: local agents in casts` — workspace.py + daemoncraft.py `cmd_start()` fix
+- `feat: lab cast with CompAII as local agent + optional agent_loop` — lab.yaml + start_local_agent_loop() + cmd_daemon() fix + docs
+
+**Service changes:**
+- `daemoncraft-bot-compaii.service` — DISABLED (replaced by cast `lab`)
+- `daemoncraft-cast.service` — ENABLED, running cast `lab`
+- `~/.config/daemoncraft/cast.conf` — `CAST=lab`
+
+**Active processes under daemoncraft-cast.service:**
+| Process | PID | Role |
+|---|---|---|
+| `python3 agents/daemoncraft.py daemon lab` | 392015 | Supervisor |
+| `node server.js` | 392017 | Bot API (:3003) |
+| `python agent_loop.py --interval 7` | 392073 | Autonomous heartbeat loop |
+
+**Env vars in `~/.hermes/.env`:**
+```
+MC_API_URL=http://localhost:3003
+EMBODIED_SERVICE_URL=http://localhost:7790
+MC_USERNAME=CompAII
+```
+
+**Key design decisions documented:**
+1. `type: local` agents reuse existing HERMES_HOME — no workspace isolation
+2. `agent_loop: true` is OPTIONAL for local agents (default false) — used only for debugging autonomous behavior
+3. Local agent_loop uses deploy-target venv (`~/.hermes/hermes-agent/venv`) and existing HERMES_HOME
+4. Standalone `daemoncraft-bot-*.service` pattern is deprecated in favor of cast-managed bots
+5. Two toolset approach: CompAII uses both `minecraft` (direct mc_* tools) and `embodiment` (delegated via gAndy)
+
+
+## Completed This Session — 2026-05-16
+
+### Policy Import (6 Kanban tasks completed)
+- **t_74f2f669** — Created `agents/gemma_policy.py` (349 lines, 5-layer policy: scope, ambiguity, decompose, normalize, narrow tools). 23/23 tests pass. Commit `eb0138c`.
+- **t_fd41ddfb** — Wired policy into `tools/embodied_plan_tool.py` in hermes-agent fork (`feat/daemoncraft`). Platform-aware `policy_mode` auto/raw. 16/16 tests. Commit `7aaced594`.
+- **t_498cd069** — Fixed gateway heartbeat: narrowed `allowed_tools` to perception-only (5 tools). Reverted risky `_handler` import. Commit `05dee30fe`.
+- **t_cf186b4e** — Restructured reference tests into policy-aware layers. 35/37 pass (2 flaky against live model). Commit `10cde45`.
+- **t_fe0eaf33** — Schema sync with Mariano repo — identical blob_sha, metadata refreshed. Commit `99d16ff`.
+- **t_b2cfbc93** — Verification hooks in `/intent` endpoint: JSONL logging with intent_original, language detection, allowed_tools chain, execution outcome. Commit `62c5c05`.
+
+### World State Completion (17 fields)
+- **player_health** — Now read from `bot.players[name].health` via `/nearby`. Bot server line 1343 patched.
+- **remembered_places** — New `GET /marks` endpoint on bot server + world_state composer reads it.
+- **target_positions** — Added as `{}` to world_state.
+- Commit `17fd6de`.
+
+### Chat Fixes
+- **Whisper broadcast** — `/msg` whispers now trigger `broadcastDashboard('chat', ...)` via WebSocket (line 566). Gateway was missing whispers. Commit `83dc401`.
+- **Authorization** — Added `DAEMONCRAFT_ALLOWED_USERS=<UUID>` to gateway `.env` (NicoElViejoGamer was unauthorized).
+
+### Recovery Reconnection
+- **Tier 2a spatial recovery** — Reconnected `recovery_candidates.py` pattern into `embodied_plan_tool.py` raw handler. Spatial errors (target_occupied, no_solid_neighbor, bot_in_target) retry with previous_error payload. Commit `56c61bad4` on hermes-agent `feat/daemoncraft`.
+
+### Kanban Methodology Fix
+- Corrected anti-canonical Kanban patterns in global MEMORY.md, hermes-kanban skill, and HMK library.
+- `--assignee` auto-promotes to `ready` by design — canonical.
+- Parent/child dependency gating — canonical.
+- Code tasks use `review-required` block pattern per `kanban-worker` skill.
+
+### Runtime State
+- DaemonCraft `feat/canonical-loop`: 1272 lines, 8 new commits this session.
+- hermes-agent `feat/daemoncraft`: 2 new commits (wire policy + Tier 2a recovery).
+- Deploy target synced. Gateway active and authorized.
+- Bot CompAII on :3003, position (538, 118, -376), health 20.
+
+### Next Session Priority
+- Test loops: use Mariano/Fede experiment methodology to validate tool access and loop integrity.
+- Dashboard unification card: `t_e13dbc90`.
+
+---
+
+## macOS Local Development Notes (Annie/Oliva)
 
 ### Docker Desktop — No `network_mode: host`
 
