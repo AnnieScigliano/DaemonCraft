@@ -45,7 +45,7 @@ agents:
     gamemode: creative
     immortal: true
     max_chat_chars: 480
-    agent_loop: false
+    agent_loop: true
 
 # Voice configuration for TTS output (gateway -> dashboard playback)
 voice:

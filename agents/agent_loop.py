@@ -760,6 +760,26 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 7):
                     events = []
                     if triggered:
                         events.append("Chat or quest activity detected")
+                    
+                    # Include external events from queue in heartbeat
+                    if events_raw:
+                        for ev in events_raw:
+                            ev_type = ev.get("event", "unknown")
+                            if ev_type == "chat":
+                                events.append(f"Chat from {ev.get('player', '?')}: {ev.get('text', '?')}")
+                            elif ev_type == "message":
+                                events.append(f"Message: {ev.get('text', '?')}")
+                            elif ev_type == "tool_called":
+                                events.append(f"Tool called: {ev.get('tool', '?')}")
+                            elif ev_type == "world_change":
+                                events.append(f"World change: {ev.get('note', '?')}")
+                            elif ev_type == "code_changed":
+                                events.append(f"Code updated: {ev.get('commit', '?')}")
+                            else:
+                                events.append(f"External event: {ev_type}")
+                        # Force wake_up when external events exist
+                        if not triggered:
+                            triggered = True
 
                     # Compose minimal body_session so Steve knows what the body is doing
                     task = status.get("task")

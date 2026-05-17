@@ -25,7 +25,7 @@ import { composeWorldState } from "./lib/world_state.js";
 import { callGemmaAndy, GEMMA_ANDY_MODEL, OLLAMA_URL } from "./lib/ollama.js";
 import { parseGemmaAndyResponse } from "./lib/parser.js";
 import { dispatch } from "./lib/dispatcher.js";
-import { DEFAULT_BOT_URL } from "./lib/refs.js";
+import { DEFAULT_BOT_URL, setBotUrl } from "./lib/refs.js";
 import { applyMitigations } from "./lib/mitigations.js";
 import {
   DEFAULT_GUARDIAN_CONSTRAINTS,
