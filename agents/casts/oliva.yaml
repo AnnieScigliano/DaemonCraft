@@ -34,7 +34,8 @@ soul_file: SOUL-oliva.md
 
 agents:
   - name: Oliva
-    template: oliva
+    type: local
+    hermes_home: ~/agents/oliva/hermes-home
     port: 3003
     model: MiniMax-M2.7
     provider: minimax
@@ -44,6 +45,7 @@ agents:
     gamemode: creative
     immortal: true
     max_chat_chars: 480
+    agent_loop: false
 
 # Voice configuration for TTS output (gateway -> dashboard playback)
 voice:
