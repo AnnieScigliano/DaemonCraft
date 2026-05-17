@@ -1408,50 +1408,9 @@ MC_USERNAME=CompAII
 - Test loops: use Mariano/Fede experiment methodology to validate tool access and loop integrity.
 - Dashboard unification card: `t_e13dbc90`.
 
----
+## DaemonCraft SOUL parity notes
 
-## macOS Local Development Notes (Annie/Oliva)
-
-### Docker Desktop — No `network_mode: host`
-
-Docker Desktop on macOS does **not** support `network_mode: host`. The `docker-compose.yml` uses an explicit bridge network (`daemoncraft`) with port mappings instead:
-- `25565:25565` (Minecraft Java)
-- `25575:25575` (RCON)
-- `19132:19132/udp` (Bedrock/Geyser)
-
-This is the correct macOS configuration. Do not change it to `network_mode: host`; it will break LAN/VPN discovery on macOS hosts.
-
-### Node.js v25 — `mine-photo` canvas module workaround (historical)
-
-**Status:** `mine-photo` has been fully replaced by `prismarine-viewer` + `puppeteer` (see Screenshots section above). This note is preserved only for reference if reviving old code.
-
-Node.js v25 broke the `mine-photo` canvas/texture module. The viable workaround for headless operation was stubbing the module. If resurrecting pre-DC-57 screenshot code on Node ≥25, apply the stub or downgrade Node.
-
-### Python compatibility — daemoncraft.py requires Python 3.10+
-
-`daemoncraft.py` and the `hermes_cli` codebase use PEP 604 union syntax (`X | Y`) and other Python 3.10+ features. The system default on this machine is Python 3.9.
-
-**Always use the Hermes venv:**
-```bash
-~/.hermes/hermes-agent/venv/bin/python
-```
-
-If forced to run with system Python 3.9, patch type annotations to `typing.Optional` and replace `X | Y` with `typing.Union`. The profile generator already handles this when creating cast profiles via the venv.
-
-### Server sizing (local dev)
-
-Docker Desktop is configured with **6 GB** RAM on this machine. The Minecraft container requests:
-- `MEMORY: 5G`
-- `VIEW_DISTANCE: 6`
-- `SIMULATION_DISTANCE: 6`
-- `MAX_PLAYERS: 10`
-
-These values are set in `docker-compose.yml` and override `server/server.properties`. The `docker-compose.yml` is the source of truth for the containerized server.
-
-### Project documentation cross-reference
-
-Structured DaemonCraft documentation (domain pages, entities, setup guides) lives in the shared wiki:
-- `~/wiki/concepts/daemoncraft-*`
-- `~/wiki/entities/*`
-
-Do not duplicate long-form docs in this MEMORY.md — link to the wiki instead.
+- CompAII's DaemonCraft embodiment module lives at `~/.hermes/SOUL_daemoncraft.md`.
+- The corresponding lab/local-agent template lives at `agents/SOUL-lab.md` and is referenced by `agents/casts/lab.yaml`.
+- Universal bot behavior improvements belong in `agents/SOUL-base.md`; lab/local-only rules belong in `agents/SOUL-lab.md`; CompAII-only identity belongs in `~/.hermes/SOUL_daemoncraft.md`.
+- Runtime-only SOUL edits are regressions. Keep runtime/module/template parity when improving embodied behavior.
