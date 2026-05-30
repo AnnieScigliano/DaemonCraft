@@ -31,8 +31,10 @@ HERMES_DIR = Path.home() / ".hermes" / "hermes-agent"
 if str(HERMES_DIR) not in sys.path:
     sys.path.insert(0, str(HERMES_DIR))
 
-# Import plan schema from same directory (Autonomia Corporal)
 _AGENTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _AGENTS_DIR.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(_AGENTS_DIR))
 
@@ -46,6 +48,11 @@ BOT_USERNAME = os.getenv("MC_USERNAME", "Steve").lower()
 _METRICS_DIR_DEFAULT = Path.home() / ".hermes" / "metrics"
 METRICS_CAST = os.getenv("MC_METRICS_CAST", "")  # set by daemoncraft.py launcher
 METRICS_DIR = Path(os.getenv("MC_METRICS_DIR", str(_METRICS_DIR_DEFAULT)))
+
+# Phase 1 Cross-Layer Visibility: populated by main() when RunnerThread is started.
+# _build_body_session() reads reflex_history from here for heartbeat enrichment.
+_runner = None
+_last_l4_turn_ts = 0  # updated by wake_body() when L4 gets a turn
 
 
 def _emit_metric(kind: str, **fields) -> None:
@@ -114,7 +121,8 @@ def _get_json(path: str) -> dict:
 
 
 def send_heartbeat_context(status: dict, nearby: dict, inventory: dict, plan: dict, events: list,
-                          body_session: dict | None = None) -> bool:
+                          body_session: dict | None = None,
+                          events_context: str | None = None) -> bool:
     """Send a perception snapshot to the gateway via the bot server."""
     payload = {
         "status": status,
@@ -125,6 +133,8 @@ def send_heartbeat_context(status: dict, nearby: dict, inventory: dict, plan: di
     }
     if body_session:
         payload["body_session"] = body_session
+    if events_context:
+        payload["events_context"] = events_context
     return _post_json("/heartbeat/context", payload)
 
 
@@ -163,6 +173,30 @@ def fetch_bot_inventory() -> dict:
         return {}
 
 
+# Track seen actions to report new LLM decisions in real time
+_seen_actions: set = set()
+
+def fetch_new_actions() -> list[dict]:
+    """Fetch bot actions since last check. Returns list of new action dicts."""
+    global _seen_actions
+    try:
+        data = _get_json("/actions")
+        actions = data.get("data", {}).get("actions", [])
+        new_actions = []
+        for a in actions:
+            # Use (time, action) as unique key
+            key = (a.get("time", 0), a.get("action", ""))
+            if key not in _seen_actions:
+                _seen_actions.add(key)
+                new_actions.append(a)
+        # Trim seen set to avoid unbounded growth
+        if len(_seen_actions) > 500:
+            _seen_actions = set(sorted(_seen_actions)[-200:])
+        return new_actions
+    except Exception:
+        return []
+
+
 # ══════════════════════════════════════════════════════════════════════════════════════════════════════════
 # Singleton Session — Context Stream + Event Queue
 # ══════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -170,17 +204,22 @@ def fetch_bot_inventory() -> dict:
 _SESSION_DIR = Path.home() / ".hermes" / "sessions"
 _SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
-# Per-bot stream and event files — derived from MC_USERNAME env var
-_STREAM_FILE = _SESSION_DIR / f"{BOT_USERNAME}-stream.json"
-_STREAM_TMP = _SESSION_DIR / f"{BOT_USERNAME}-stream.tmp"
-_EVENTS_FILE = _SESSION_DIR / f"{BOT_USERNAME}-events.jsonl"
-_EVENTS_PROCESSING = _SESSION_DIR / f"{BOT_USERNAME}-events.processing"
+# Per-bot stream and event files — derived from MC_USERNAME env var,
+# overridable via DAEMONCRAFT_STREAM_FILE and DAEMONCRAFT_EVENTS_FILE
+# for the canonical names (daemoncraft-stream.json, daemoncraft-events.jsonl).
+_STREAM_FILE = Path(os.getenv("DAEMONCRAFT_STREAM_FILE",
+    str(_SESSION_DIR / f"{BOT_USERNAME}-stream.json")))
+_STREAM_TMP = _SESSION_DIR / f"{_STREAM_FILE.stem}.tmp"
+_EVENTS_FILE = Path(os.getenv("DAEMONCRAFT_EVENTS_FILE",
+    str(_SESSION_DIR / f"{BOT_USERNAME}-events.jsonl")))
+_EVENTS_PROCESSING = _SESSION_DIR / f"{_EVENTS_FILE.stem}.processing"
 
 
 def export_context_stream(status: dict, nearby: dict, inventory: dict,
                           bot_plan: dict = None, last_chat: list = None,
                           errors: list = None, events_consumed: int = 0,
-                          tick: int = 0, session_id: str = "daemoncraft-singleton"):
+                          tick: int = 0, session_id: str = "daemoncraft-singleton",
+                          events_raw: list | None = None):
     """Export current bot state to daemoncraft-stream.json via atomic rename."""
     try:
         payload = {
@@ -208,6 +247,7 @@ def export_context_stream(status: dict, nearby: dict, inventory: dict,
             "last_chat": last_chat or status.get("unreadChat", []),
             "errors": errors or [],
             "events_consumed": events_consumed,
+            "events": events_raw or [],
         }
         _STREAM_TMP.write_text(json.dumps(payload, indent=2))
         _STREAM_TMP.rename(_STREAM_FILE)
@@ -288,6 +328,74 @@ def _log_event(event: str, **fields) -> None:
 
 
 
+# ── Health drop monitor ────────────────────────────────────────────
+
+_HD_WINDOW = int(os.getenv("HEALTH_DROP_WINDOW_SIZE", "5"))
+_HD_THRESHOLD = float(os.getenv("HEALTH_DROP_THRESHOLD", "0.20"))
+_HD_MAX_INTERVAL = float(os.getenv("HEALTH_DROP_INTERVAL_S", "1.5"))
+_health_history: list[tuple[float, float]] = []  # [(ts, health), ...]
+
+
+def detect_rapid_health_drop(current_health: float, max_health: float) -> bool:
+    """Return True if health dropped > threshold% within the interval.
+
+    Two criteria, both must be met:
+
+    1. Cumulative drop from the HIGHEST value in the window exceeds
+       the threshold % of max_health.
+    2. Drop rate per health-sample exceeds a minimum steepness (40% of
+       the cumulative threshold per sample). Filters gradual multi-tick
+       descent (1 HP/tick over 5 ticks) while catching sudden spikes
+       (6 HP in one tick).
+
+    Configurable via env vars: HEALTH_DROP_WINDOW_SIZE,
+    HEALTH_DROP_THRESHOLD, HEALTH_DROP_INTERVAL_S.
+    """
+    if not max_health:
+        return False
+
+    now = time.time()
+    _health_history.append((now, current_health))
+    # Trim to window
+    while len(_health_history) > _HD_WINDOW:
+        _health_history.pop(0)
+
+    if len(_health_history) < 2:
+        return False
+
+    # Only fire if health actually decreased since the last tick
+    if current_health >= _health_history[-2][1]:
+        return False
+
+    # --- Criterion 1: cumulative drop exceeds threshold ---
+    valid_samples = _health_history[:-1]
+    valid_in_window = [(t, h) for t, h in valid_samples
+                       if now - t <= _HD_MAX_INTERVAL]
+    if not valid_in_window:
+        return False
+    baseline = max(h for _, h in valid_in_window)
+    if baseline == 0.0:
+        return False
+
+    cumulative_drop = (baseline - current_health) / max_health
+    if cumulative_drop < _HD_THRESHOLD:
+        return False
+
+    # --- Criterion 2: steepness per sample ---
+    samples_since_baseline = 0
+    for _, h in reversed(valid_in_window):
+        samples_since_baseline += 1
+        if h == baseline:
+            break
+
+    if samples_since_baseline <= 0:
+        return False
+
+    rate_threshold = _HD_THRESHOLD * 0.4
+    rate = cumulative_drop / samples_since_baseline
+    return rate >= rate_threshold
+
+
 def check_hazards(status: dict) -> str | None:
     """Check for critical hazards in bot status that require immediate attention."""
     if not status:
@@ -327,6 +435,46 @@ def check_hazards(status: dict) -> str | None:
     return None
 
 
+def _defend_against_ranged(status: dict) -> bool:
+    """If bot is taking ranged damage, identify attacker and neutralize it.
+    
+    Called from the health-drop handler (L3). Does NOT duplicate L2 runner
+    (which handles <3m threats). Focuses on ranged attackers (skeleton, pillager, etc.)
+    that can kill the bot while it ignores them.
+    
+    Returns True if a combat action was taken.
+    """
+    combat = _get_json("/combat").get("data", {})
+    hostiles = combat.get("hostiles", [])
+    if not hostiles:
+        return False
+    
+    # Ranged attackers first (can kill from distance without L2 triggering)
+    RANGED_TYPES = ["skeleton", "stray", "pillager", "witch", "blaze", "ghast", "phantom"]
+    
+    # Sort by distance
+    hostiles.sort(key=lambda h: float(h.get("distance", 999)))
+    
+    # Prefer ranged attackers
+    target = None
+    for h in hostiles:
+        htype = h.get("type", "").lower()
+        if any(r in htype for r in RANGED_TYPES):
+            target = h
+            break
+    
+    # Fallback: any hostile
+    if not target:
+        target = hostiles[0]
+    
+    tname = target.get("type", "unknown")
+    tdist = target.get("distance", "?")
+    print(f"[loop] RANGED DEFENSE: attacking {tname} at {tdist}m", flush=True)
+    
+    _post_json("/action/attack", {"target": tname})
+    return True
+
+
 # ═════════════════════════════════════════════════════════════════════════════════════════════════════════
 # Heartbeat loop
 # ═════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -337,7 +485,198 @@ _LAST_HAZARD_ALERT = {}     # hazard_type -> timestamp (cooldown for wake_steve)
 _HAZARD_COOLDOWN_S = 30
 
 
-def wake_steve(reason: str, detail: str = "") -> bool:
+def _build_body_session(status: dict, reason: str = "idle") -> dict:
+    """Build enriched body_session with combat data, runner state, and action history."""
+    task = status.get("task")
+    pos = status.get("position", {})
+
+    # Fetch combat snapshot for runner state + hostile details
+    combat_data = _get_json("/combat").get("data", {})
+
+    # Build action history from bot server (oldest first)
+    action_history = combat_data.get("lastActions") or []
+
+    # Runner state inferred from mutex owner
+    mutex = combat_data.get("mutex") or {}
+    runner_reflex = "IDLE"
+    if mutex.get("owner") == "runner":
+        runner_reflex = f"RUNNER_ACTIVE (mode={mutex.get('mode', '?')})"
+
+    # Runner activity delta since L4's last active turn
+    runner_activity = {"total": 0, "detail": [], "summary": ""}
+    if _runner and _last_l4_turn_ts > 0:
+        try:
+            runner_activity = _runner.get_activity_summary(since_ts=_last_l4_turn_ts)
+        except Exception:
+            pass
+
+    # Nearby hostiles with positions
+    hostiles = combat_data.get("hostiles") or []
+
+    # ── Scene graph from /scene endpoint (compact projection) ──
+    scene_graph = None
+    try:
+        scene_resp = _get_json("/scene")
+        if scene_resp and scene_resp.get("ok"):
+            s = scene_resp.get("data", {}).get("structured", {})
+            if s:
+                scene_graph = {
+                    "pos": s.get("position"),
+                    "face": s.get("facing"),
+                    "around": {k: v["type"] for k, v in s.get("blocks_cardinal", {}).items()},
+                    "above": [b["type"] for b in s.get("blocks_above", [])],
+                    "surface": s.get("is_surface"),
+                    "headroom": s.get("headroom_blocks"),
+                    "entities": len(s.get("entities", [])),
+                    "risks": s.get("risks", []),
+                    "tick": s.get("tick"),
+                }
+    except Exception:
+        pass
+
+    # ── Judge ring buffer — read pending entries, consume L3's own ──
+    last_judge = None
+    pending_judges = []
+    try:
+        jr = _get_json("/judge/pending")
+        if jr and jr.get("ok") and jr.get("data"):
+            pending = jr["data"]
+            # L3 consumes only entries it initiated (tagged l3_loop)
+            l3_ticks = [j["captured_at_tick"] for j in pending if j.get("initiator") == "l3_loop"]
+            if l3_ticks:
+                _post_json("/judge/consume", {"ticks": l3_ticks})
+            # Pass all pending entries (including L4's) to body_session
+            pending_judges = pending
+            if pending_judges:
+                # last_judge = most recent for backward compat
+                most_recent = pending_judges[-1]
+                last_judge = {
+                    "action": most_recent.get("action"),
+                    "outcome": most_recent.get("outcome"),
+                    "confidence": most_recent.get("confidence"),
+                    "reason": most_recent.get("reason_code"),
+                    "delta": most_recent.get("position_delta"),
+                    "tick": most_recent.get("captured_at_tick"),
+                    "initiator": most_recent.get("initiator"),
+                }
+    except Exception:
+        pass
+
+    return {
+        "heartbeat_reason": reason,
+        "mode": task.get("status") if task else "idle",
+        "last_action": task.get("action") if task else None,
+        "action_history": action_history,
+        "position": pos,
+        "health": status.get("health"),
+        "food": status.get("food"),
+        "holding": status.get("holding"),
+        "on_ground": status.get("onGround"),
+        "dimension": status.get("dimension"),
+        "is_day": status.get("isDay"),
+        "nearby_hostiles": hostiles,
+        "runner_reflex": runner_reflex,
+        "runner_activity": runner_activity,
+        "executor_state": _executor.get_state() if _executor else {"active": False},
+        "orchestrator_state": _orchestrator.get_last_result() if _orchestrator else {"active": False},
+        "scene_graph": scene_graph,
+        "last_judge": last_judge,
+        "pending_judges": pending_judges,
+    }
+
+
+def _check_executor_resume() -> str | None:
+    """If an active quantified intent exists and mutex is IDLE, resume it.
+    
+    Called from wake_body after each heartbeat that reaches L4.
+    Returns the re-dispatched intent string or None.
+    """
+    global _executor
+    if not _executor or not _executor.has_active_intent():
+        return None
+    
+    combat_data = _get_json("/combat").get("data", {})
+    mutex = combat_data.get("mutex") or {}
+    mutex_mode = mutex.get("mode", -1)
+    if mutex_mode != 0:  # CONTROL_MODE.IDLE
+        return None
+    
+    runner_activity = {}
+    global _runner
+    if _runner and _last_l4_turn_ts > 0:
+        try:
+            runner_activity = _runner.get_activity_summary(since_ts=_last_l4_turn_ts)
+        except Exception:
+            pass
+    
+    return _executor.resume_after_interrupt(runner_activity)
+
+
+def _poll_shared_state() -> None:
+    """Check shared state files written by Hermes tools (mc_* via bot server).
+    
+    Reads executor_intent.json for new quantified intents and
+    plan_manifest.json for new PlanManifest submissions.
+    Consumes each file once (deletes after reading).
+    """
+    import json as _json_mod
+    runner_dir = os.getenv("MC_RUNNER_STATE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "daemoncraft", "lab"
+    )
+
+    executor_path = os.path.join(runner_dir, "executor_intent.json")
+    plan_path = os.path.join(runner_dir, "plan_manifest.json")
+
+    global _executor, _orchestrator
+
+    # Fase 2: New quantified intent submission
+    if os.path.exists(executor_path):
+        try:
+            with open(executor_path) as f:
+                data = _json_mod.load(f)
+            intent_type = data.get("intent_type", "")
+            target = int(data.get("target_count", 0))
+            verify = data.get("verify_spec")
+            if intent_type and target > 0 and _executor:
+                from agents.plan_schema import VerifySpec as _VS, VerifyType as _VT
+                vs = None
+                if verify and verify.get("type"):
+                    vs = _VS(
+                        type=_VT(verify["type"].lower()),
+                        item=verify.get("item", ""),
+                        count=int(verify.get("count", 0)),
+                    )
+                _executor.start_intent(intent_type, target, verify_spec=vs)
+                _log_event("executor", msg=f"started intent from shared state: {intent_type} {target}")
+            os.remove(executor_path)  # consume once
+            try:
+                os.remove(executor_path + ".done")  # cleanup marker if any
+            except OSError:
+                pass
+        except Exception as e:
+            _log_event("executor", msg=f"shared state read error: {e}")
+
+    # Fase 3: New plan manifest submission
+    if os.path.exists(plan_path):
+        try:
+            with open(plan_path) as f:
+                data = _json_mod.load(f)
+            manifest_dict = data.get("manifest")
+            if manifest_dict and _orchestrator:
+                from agents.plan_schema import PlanManifest as _PM
+                manifest = _PM.from_dict(manifest_dict)
+                _orchestrator.validate_manifest(manifest)
+                outcome = _orchestrator.execute_plan(manifest)
+                _log_event("orchestrator", msg=f"plan executed: {outcome.get('status')} "
+                    f"({outcome.get('done', 0)}/{outcome.get('total', 0)})")
+                if outcome.get("status") == "escalated":
+                    _log_event("orchestrator", msg=f"ESCALATED: {outcome.get('previous_error', {})}")
+            os.remove(plan_path)  # consume once
+        except Exception as e:
+            _log_event("orchestrator", msg=f"shared state read error: {e}")
+
+
+def wake_body(reason: str, detail: str = "") -> bool:
     """Alert Steve (Hermes agent) by sending an emergency heartbeat with the alert.
     
     Cooldown: same hazard type is not repeated within _HAZARD_COOLDOWN_S seconds.
@@ -354,17 +693,22 @@ def wake_steve(reason: str, detail: str = "") -> bool:
         inventory = fetch_bot_inventory()
         alert = f"ALERT: {reason}. {detail}".strip()
         events = [alert]
-        ok = send_heartbeat_context(status, nearby, inventory, {}, events)
+        body_session = _build_body_session(status, reason=reason)
+        ok = send_heartbeat_context(status, nearby, inventory, {}, events, body_session=body_session)
         if ok:
+            global _last_l4_turn_ts
+            _last_l4_turn_ts = now
             _LAST_HAZARD_ALERT[hazard_key] = now
-        _log_event("wake_steve_sent", reason=reason, detail=detail, ok=ok)
+            # If executor has an active intent and mutex is IDLE, resume it
+            _check_executor_resume()
+        _log_event("wake_body_sent", reason=reason, detail=detail, ok=ok)
         return ok
     except Exception as e:
-        _log_event("wake_steve_failed", reason=reason, error=str(e))
+        _log_event("wake_body_failed", reason=reason, error=str(e))
         return False
 
 
-def call_embodied(intent: str, deadline_s: int = 20, previous_error: dict | None = None) -> dict:
+def call_embodied(intent: str, deadline_s: int = 60, previous_error: dict | None = None) -> dict:
     """Call POST /intent on the embodied service. Retries with backoff."""
     last_error = None
     for attempt in range(_MAX_EMBODIED_RETRIES + 1):
@@ -410,6 +754,13 @@ last_chat_time = int(time.time() * 1000)
 message_lock = threading.Lock()
 ws_connected = threading.Event()
 turn_in_progress = threading.Event()
+
+_controller_mode = "lab"  # default to lab (safe); refreshed from /controller/mode
+_controller_mode_lock = threading.Lock()
+
+def _is_lab_mode() -> bool:
+    with _controller_mode_lock:
+        return _controller_mode == "lab"
 
 STANDBY_FILE = os.getenv("STANDBY_FILE", "")
 
@@ -702,12 +1053,37 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 7):
     start_quest_engine()
 
     turn_count = 0
+    _last_lease_refresh = 0
 
+    hazard = None
+    reason = "idle"
+    status = None
     try:
         while True:
             global _IDLE_HEARTBEAT_COUNT
             turn_count += 1
             now = time.time()
+
+            # Print new bot actions every tick (reflects LLM tool calls regardless of loop path)
+            new_actions = fetch_new_actions()
+            for a in new_actions:
+                act = a.get("action", "?")
+                status = a.get("status", "?")
+                print(f"[loop] ACTION #{turn_count}: {act} ({status})", flush=True)
+
+            # ── Controller Mode: no-op in lab, claim autonomous if needed ──
+            if now - _last_lease_refresh > 30:
+                _last_lease_refresh = now
+                try:
+                    mode_data = _get_json("/controller/mode")
+                    current = mode_data.get("data", {}).get("mode")
+                    if current:
+                        with _controller_mode_lock:
+                            _controller_mode = current
+                    if current != "lab" and current != "autonomous":
+                        _post_json("/controller/mode", {"mode": "autonomous"})
+                except Exception:
+                    pass
 
             triggered = chat_event.wait(timeout=interval)
             chat_event.clear()
@@ -723,16 +1099,89 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 7):
                 hazard = check_hazards(status)
                 if hazard:
                     print(f"[loop] HAZARD DETECTED: {hazard}", flush=True)
-                    wake_steve("hazard_critical", detail=hazard)
+                    # Stream export + event consumption on every tick
+                    events_raw = read_and_clear_event_queue()
+                    export_context_stream(
+                        status=status, nearby=fetch_bot_nearby(),
+                        inventory=fetch_bot_inventory(),
+                        bot_plan=fetch_plan(),
+                        events_consumed=len(events_raw),
+                        tick=turn_count,
+                        events_raw=events_raw,
+                    )
+                    if _is_lab_mode():
+                        if hazard != "No immediate threat":
+                            print(f"[loop] LAB MODE — hazard logged, no autonomous action", flush=True)
+                        send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
+                        _IDLE_HEARTBEAT_COUNT = 0
+                        continue
+                    wake_body("hazard_critical", detail=hazard)
+                    # Poll shared state even during hazards (cross-layer pipeline)
+                    _poll_shared_state()
                     send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
+                    _IDLE_HEARTBEAT_COUNT = 0  # Reset counter to avoid double-fire
                     continue
             except Exception as e:
                 print(f"[loop] Hazard check error: {e}", flush=True)
+
+            # ── Rapid health drop check every tick ──
+            try:
+                health = status.get("health", 20)
+                max_hp = status.get("maxHealth", 20)
+                if detect_rapid_health_drop(health, max_hp):
+                    print(f"[loop] RAPID HEALTH DROP: {health}/{max_hp}", flush=True)
+                    if _is_lab_mode():
+                        print(f"[loop] LAB MODE — health drop logged, no autonomous action", flush=True)
+                        send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
+                        _IDLE_HEARTBEAT_COUNT = 0
+                        continue
+                    _defend_against_ranged(status)
+                    # Stream export + event consumption on every tick
+                    events_raw = read_and_clear_event_queue()
+                    events_context = format_events_for_injection(events_raw)
+                    export_context_stream(
+                        status=status, nearby=fetch_bot_nearby(),
+                        inventory=fetch_bot_inventory(),
+                        bot_plan=fetch_plan(),
+                        events_consumed=len(events_raw),
+                        tick=turn_count,
+                        events_raw=events_raw,
+                    )
+                    wake_body("rapid_health_drop", detail=f"health={health}/{max_hp}")
+                    _poll_shared_state()
+                    send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
+                    _IDLE_HEARTBEAT_COUNT = 0
+                    continue
+            except Exception as e:
+                print(f"[loop] Health drop check error: {e}", flush=True)
 
             # ── Periodic heartbeat ──
             _IDLE_HEARTBEAT_COUNT += 1
             if _IDLE_HEARTBEAT_COUNT >= _IDLE_HEARTBEAT_EVERY:
                 _IDLE_HEARTBEAT_COUNT = 0
+                # Fase 2+3: poll shared state for new intent/plan submissions
+                _poll_shared_state()
+                # Fase 2: check if executor needs to resume after L2 interrupt
+                _check_executor_resume()
+                # Fase 3: sync orchestrator progress (executor → orchestrator state)
+                if _orchestrator:
+                    _orchestrator.sync_progress()
+
+                if _is_lab_mode():
+                    # Export context for CLI user but do NOT trigger LLM
+                    try:
+                        status = fetch_bot_status()
+                        export_context_stream(
+                            status=status, nearby=fetch_bot_nearby(),
+                            inventory=fetch_bot_inventory(),
+                            bot_plan=fetch_plan(),
+                            events_consumed=0,
+                            tick=turn_count,
+                        )
+                    except Exception:
+                        pass
+                    send_agent_heartbeat(next_turn_in=interval, turn_in_progress=False)
+                    continue
                 print(f"[loop] Turn {turn_count} — idle heartbeat...", flush=True)
                 turn_in_progress.set()
                 send_agent_heartbeat(next_turn_in=None, turn_in_progress=True)
@@ -749,12 +1198,29 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 7):
                     if events_context:
                         print(f"[loop] Consumed {len(events_raw)} external events", flush=True)
 
+                    # Print agent decisions from the autonomous LLM session (gateway writes them)
+                    for ev in (events_raw or []):
+                        if ev.get("type") == "agent_response":
+                            text = ev.get("text", "")
+                            tools = ev.get("tool_calls", [])
+                            tools_str = ", ".join(tools) if tools else "none"
+                            text_preview = text[:120] + "..." if len(text) > 120 else text
+                            print(f"[loop] LLM #{turn_count}: tools=[{tools_str}] text=\"{text_preview}\"", flush=True)
+
+                    # Print new bot actions (reflects LLM tool calls in real time)
+                    new_actions = fetch_new_actions()
+                    for a in new_actions:
+                        act = a.get("action", "?")
+                        status = a.get("status", "?")
+                        print(f"[loop] ACTION: {act} ({status})", flush=True)
+
                     # Singleton Session: export context stream
                     export_context_stream(
                         status=status, nearby=nearby, inventory=inventory,
                         bot_plan=bot_plan,
                         events_consumed=len(events_raw),
                         tick=turn_count,
+                        events_raw=events_raw,
                     )
 
                     events = []
@@ -781,18 +1247,21 @@ def run_agent_loop(profile_name: str, initial_prompt: str, interval: int = 7):
                         if not triggered:
                             triggered = True
 
-                    # Compose minimal body_session so Steve knows what the body is doing
-                    task = status.get("task")
-                    body_session = {
-                        "mode": task.get("status") if task else "idle",
-                        "last_action": task.get("action") if task else None,
-                        "position": status.get("position"),
-                        "health": status.get("health"),
-                        "holding": status.get("holding"),
-                        "on_ground": status.get("onGround"),
-                    }
+                    # Determine heartbeat reason and build enriched body_session
+                    reason = "idle"
+                    if triggered:
+                        reason = "chat_or_quest_activity"
+                    if hazard:
+                        reason = hazard
 
-                    ok = send_heartbeat_context(status, nearby, inventory, bot_plan, events, body_session=body_session)
+                    body_session = _build_body_session(status, reason=reason)
+
+                    # Inject event context into heartbeat so agent sees it
+                    ok = send_heartbeat_context(
+                        status, nearby, inventory, bot_plan, events,
+                        body_session=body_session,
+                        events_context=events_context if events_context else None,
+                    )
                     if ok:
                         print(f"[loop] Idle heartbeat sent", flush=True)
                         _emit_metric("heartbeat", triggered=bool(triggered))
@@ -815,6 +1284,47 @@ def main():
     parser.add_argument("--prompt", default="Begin.", help="Unused legacy arg")
     parser.add_argument("--interval", type=int, default=30, help="Seconds between heartbeats")
     args = parser.parse_args()
+
+    # Phase 1 Reactive Runner (daemon thread alongside heartbeat loop)
+    # Uses BodyMutex (/mutex/* + /action/stop) for reflex preemption of body control.
+    # EventPoller bridges bot /events (from physicsTick producers) → RunnerThread.push_event()
+    bot_api_url = MC_API_URL
+    try:
+        from agents.runner.thread import RunnerThread
+        from agents.runner.event_poller import EventPoller
+        runner = RunnerThread(bot_api_url=bot_api_url)
+        runner.start()
+        global _runner
+        _runner = runner
+        poller = EventPoller(bot_api_url=bot_api_url, runner_thread=runner)
+        poller.start()
+        print("[loop] Reactive RunnerThread + EventPoller started", flush=True)
+
+        # Fase 2: Quantified Intent Executor (cross-layer resume after L2 preemption)
+        from agents.plan_executor import QuantifiedIntentExecutor, set_executor
+        _exec = QuantifiedIntentExecutor(
+            fetch_inventory=lambda: (fetch_bot_inventory() or {}),
+            dispatch_intent=lambda intent: call_embodied(intent),
+            log=lambda s: _log_event("executor", msg=s),
+        )
+        set_executor(_exec)
+        global _executor
+        _executor = _exec
+        print("[loop] QuantifiedIntentExecutor initialized", flush=True)
+
+        # Fase 3: PlanOrchestrator (additive, safe if plan_schema changes)
+        from agents.plan_orchestrator import PlanOrchestrator
+        _orch = PlanOrchestrator(
+            executor=_exec,  # share the same executor instance
+            dispatch_intent=lambda intent: call_embodied(intent),
+            log=lambda s: _log_event("orchestrator", msg=s),
+        )
+        global _orchestrator
+        _orchestrator = _orch
+        print("[loop] PlanOrchestrator initialized (Fase 3)", flush=True)
+    except Exception as e:
+        # Additive; do not break existing loop if runner deps (requests/yaml) or package missing
+        print(f"[loop] RunnerThread + EventPoller not started (optional): {e}", flush=True)
 
     run_agent_loop(args.profile, args.prompt, args.interval)
 

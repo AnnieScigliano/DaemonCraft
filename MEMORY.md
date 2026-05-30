@@ -1,5 +1,481 @@
 # DaemonCraft Project Memory
 
+## Session 2026-05-30 — Scene Verification Framework + Macro Tools (world-aware branch)
+
+### Judge Mailbox Expansion (May 30, late session)
+- **Problem**: Single-slot judge mailbox was drained by L3 agent_loop before L4 could read it
+- **Solution**: Ring buffer (max 10) with initiator field (l2_runner, l3_loop, l4_agent)
+- L3 reads `/judge/pending` and only consumes entries with initiator=l3_loop, leaves L4 entries
+- Gateway auto-consumes L4 entries on wake_up via `/judge/consume`
+- New endpoints: GET `/judge/pending`, POST `/judge/consume`
+- `_fmt()` in minecraft_tools.py now includes `_judge` field in output
+- Files: server.js (ring buffer + endpoints), agent_loop.py (pending + selective consume), daemoncraft.py (auto-consume), minecraft_tools.py (_fmt judge)
+- Kanban: t_e9c77126, t_8fbb9157 (completed)
+- mc_move SOUL fix: `action="goto"` is REQUIRED — SOUL_daemoncraft.md updated
+
+### Construction Reliability Fixes (May 30, final session)
+- **place_fill lied**: reported "36/36 placed" but only 9 materialized. Root cause: `_genericPlace` can silently fail; `place_fill` had no verification unlike `place()`.
+- **Fix**: Added 200ms wait + `blockAt()` verification in `place_fill`. Now reports "did not materialize" for blocks that silently failed.
+- **Bot-in-volume detection**: Both `place()` and `place_fill` now refuse if bot is standing inside the target area. Clear error: "Refusing: you're standing there. Move X first."
+- **SOUL rules**: Construction Safety section added to SOUL_daemoncraft + backported to SOUL-base — never build where you stand, verify position first.
+- **6x6 base successfully built**: 36/36 orange_terracotta, verified with mc_bit. Takeaway: `fill` → `mc_bit verify` is the mandatory pattern.
+- **mc_build place** silently fails (no feedback). Underlying issue: `_fmt` judge change not picked up by running session (module caching).
+- Commits DaemonCraft: 347452f (verify fill), 8077a9a (bot-in-volume), e525664 (SOUL rules)
+
+### Branches
+- **`feat/motion-refactor`**: macro tools (staircase, spiral, tunnel) + stuck counter fix
+- **`world-aware`** (12 commits): scene verification, judge, 3D perception, surface detection, tunnel fixes
+
+### What we built
+
+**Macro Tools** (`feat/motion-refactor`, 3 commits):
+- `POST /macro` endpoint → `climbStaircase()`, `climbSpiral()`, `digTunnel()`
+- Hermes tool: `mc_macro(macro, direction?, target_y, steps_per_side?, distance?)`
+- Escape protocol: `tunnel` into wall → `spiral` up
+
+**Scene Verification Framework** (`world-aware`, 12 commits):
+- `GET /scene` → structured + narrative perception (Grok build)
+- `blocks_above` field: y+1, y+2, y+3 above bot (catches tree canopies, ceilings)
+- `is_surface`: 96-block air column + 2 open cardinals (distinguishes deep holes from surface)
+- `judgeAction()`: wraps goto/dig/place/fill/attack/collect/follow, captures before/after position, classifies outcome (success|partial_step_up|blocked|no_progress|displaced|preempted|error)
+- `GET /judge/last` — mailbox for last action verdict
+- Heartbeat enrichment: `scene_graph` + `last_judge` in body_session
+- Trust hierarchy in SOUL-base.md §2.6: scene_graph > judge
+- Lab mode guard in agent_loop.py
+
+**Key fixes:**
+- Stuck counter: save/restore `_stuckRestartCount` across `goto()` calls in `_handleStuck`
+- Tunnel direction: signed delta check (was counting any movement as success)
+- Tunnel mining: now clears feet-level block too (was only y+1 and y+2)
+- Surface detection in macros: uses same 96-block + 2-cardinal criteria as /scene
+- `fill` added to judgeIntents
+
+### Key learnings
+1. **Tool responses lie.** "Placed 16/16" ≠ 16 visible blocks. "Navigation cancelled" ≠ no movement. Always verify with mc_bit/mc_perceive.
+2. **scene_graph is a single Y slice.** It tells you what's at your current Y, not above. Always scan full volume (y-1 to y+5) before building.
+3. **gAndy times out if already executing.** Earlier plan wasn't cancelled before re-calling. Need auto-cancel (card t_c518b077).
+4. **3D perception is essential.** Built a house through a tree canopy because I only scanned ground level. `blocks_above` now catches this.
+5. **The judge works but needs richer taxonomy.** Currently success|blocked|no_progress|etc. Forum review recommended wrong_axis, overshot, partial, displaced, preempted (not yet implemented).
+6. **Position crouch on backstep.** Old recovery logic had it; stripped in refactor. Bot falls off edges. Side-quest.
+
+### Git state
+- `feat/motion-refactor`: 08200ef (macros) + dec95cd (SOUL backport) + c673f95 (combat fix)
+- `world-aware`: 12 commits from 9c03cb6 (lab guard) to 15bc98b (judge fill)
+- Hermes-agent `feat/daemoncraft`: be7c723d5 (mc_macro tool)
+
+### Files modified (world-aware)
+- `agents/bot/server.js`: /scene, /judge/last, judgeAction(), macros, surface detection
+- `agents/agent_loop.py`: lab mode guard, heartbeat scene_graph + last_judge projection
+- `agents/SOUL-base.md`: 3D perception rule, trust hierarchy §2.6, macro tools
+- `agents/bot/lib/motion-controller.js`: stuck counter fix
+- `~/.hermes/SOUL_daemoncraft.md`: macro tools, mc_bit legend, 3D perception rule
+
+### To continue after /new
+- Test escape protocol: tunnel into wall → spiral to surface
+- Test building with proper 3D scanning
+- Implement forum recommendations: richer judge taxonomy, 3×4×3 grid in scene_graph
+- Fix gAndy auto-cancel (card t_c518b077)
+- Side-quest: crouch on backstep
+- Kanban: 5 active cards under epic t_ca3d27e9
+
+### Scenegraph legend (mc_bit full format)
+`#`=stone/ore/andesite, `T`=terracotta, `a`=air, ` `(space)=air/transparent,
+`G`=grass_block, `d`=dirt, `L`=leaves, `l`=log, `.`=short_grass, `,`=leaf_litter,
+`w`=planks, `~`=water, `!`=lava
+
+## Macro Tools — 2026-05-30
+
+Three pre-canned multi-step skills available via `POST /macro` (bot server) and `mc_macro()` (Hermes tool):
+
+| Macro | Params | Pattern | Code |
+|-------|--------|---------|------|
+| `staircase` | `direction` (W/E/N/S), `target_y` | 3-block diagonal staircase upward. Stops at target_y or open sky. | `climbStaircase()` |
+| `spiral` | `target_y`, `steps_per_side` (2=1-block center pillar) | Helical staircase, rotates 90° every N steps. Stops at target_y or open sky. | `climbSpiral()` |
+| `tunnel` | `direction`, `distance` (default 10) | 2-high × 1-wide horizontal tunnel. | `digTunnel()` |
+
+**Escape protocol:** `tunnel` into wall → `spiral` up. Always prefer macros over manual step-by-step mining.
+
+**Open-sky detection:** checks 3 blocks above bot for all air. Returns `stoppedEarly=true`.
+**Step-up mechanism:** `motion.goto()` with `allowParkour=true`. Response "cancelled" is noise — verify position.
+**mc_bit legend:** `#`=solid stone/ore, `T`=terracotta, `a`=air, ` `(space)=air/transparent.
+
+**Files:**
+- Bot: `agents/bot/server.js` (climbStaircase ~line 960, climbSpiral ~line 1060, digTunnel ~line 1195, /macro endpoint ~line 5050)
+- Hermes: `~/Projects/hermes-agent/tools/minecraft_tools.py` (mc_macro tool ~line 2085, feat/daemoncraft branch)
+- Commit DaemonCraft: `08200ef` on `feat/motion-refactor`
+- Commit Hermes-agent: `be7c723d5` on `feat/daemoncraft`
+
+## Session State — 2026-05-29 (Autonomous Play Setup ✅)
+
+### What we achieved
+- **Autonomous loop pipeline**: agent_loop → heartbeat → gateway WS → wake_up → CompAII session → mc_* tools
+- Controller mode: `autonomous`
+- Model: `deepseek-v4-flash` via `platforms.daemoncraft.extra.profile` (not set up, using default from systemd)
+- **Gateway fix**: `DAEMONCRAFT_ALLOWED_USERS=system` added to systemd service Environment
+- **Deploy fix**: `~/.hermes/hermes-agent` had corrupted minecraft_tools.py (merge conflict markers + line-number corruption). Reset to `origin/main`, re-merged `feat/daemoncraft` cleanly.
+- **aiohttp fix**: Gateway venv was missing aiohttp — installed via `~/.hermes/hermes-agent/venv/bin/pip`
+
+### Curriculum
+- `~/.hermes/SOUL_daemoncraft.md` now includes "Autonomous Play — Minecraft Curriculum" section
+- 6 tiers: Wood Age → Shelter → Mining/Iron → Diamond/Enchanting → Nether → The End
+- Turn protocol: no plan → SET ONE NOW, then act. NEVER wait for a player.
+- `mc_chat` announcements on tier progression for Nico to read later
+
+### Wake-up prompt fix
+- `gateway/platforms/daemoncraft.py` line 607: changed from "Decide ... or wait" to "START following your autonomous curriculum immediately. Take ONE concrete action now. Do not wait."
+- Workspace: committed to `feat/daemoncraft`
+- Deploy: `~/.hermes/hermes-agent` has the change live
+
+### Verified circuit
+- Gateway WebSocket connected to bot :3003 (PID visible via ss -tnp)
+- Agent_loop sends heartbeats → gateway processes → DaemonCraft session wakes up
+- CompAII autonomous session IS acting (verified via Minecraft chat messages)
+- When Nico is nearby: follows him. When Nico is gone: curriculum kicks in.
+
+### Files modified this session
+| File | Change |
+|------|--------|
+| `~/.hermes/SOUL_daemoncraft.md` | Added Autonomous Curriculum section |
+| `~/.hermes/hermes-agent/gateway/platforms/daemoncraft.py` | Proactive wake-up prompt |
+| `~/.hermes/hermes-agent/tools/minecraft_tools.py` | Fixed merge conflicts (then reset) |
+| `~/.config/systemd/user/hermes-gateway.service` | Added `DAEMONCRAFT_ALLOWED_USERS=system` |
+| `~/.hermes/.env` | Added `,system` to DAEMONCRAFT_ALLOWED_USERS |
+| `~/Projects/hermes-agent/gateway/platforms/daemoncraft.py` | Backported wake-up prompt |
+
+### Service state (auto-starts on boot)
+- `daemoncraft.service` → Minecraft server
+- `daemoncraft-cast.service` → bot (node server.js :3003) + agent_loop.py
+- `hermes-gateway.service` → gateway (WebSocket to :3003, Telegram, DaemonCraft)
+- `embodied-service.service` → Gemma-Andy (:7790)
+
+### Known issues
+- Gateway logs daemoncraft platform at DEBUG level — don't expect WARNING/INFO in journal
+- Memory full (9,942/10,000 chars) — needs cleanup
+- `mc_plan` starts empty (goal: null) — curriculum now auto-creates it
+- Wake-up prompt fix is in deploy but NOT committed to deploy's git (deploy is on `main` with merge)
+
+### Git commits this session
+- DaemonCraft `feat/motion-refactor`: `fix(agent_loop): executor resume, orchestrator clear, async dispatch, logging timestamps`
+- Hermes-agent `feat/daemoncraft`: `fix(daemoncraft): proactive wake-up prompt — no plan → start curriculum`
+
+---
+
+### Fase 2: Quantified Intent Executor ✅
+- **agents/plan_executor.py** (318 lines): QuantifiedIntentExecutor class
+- **agent_loop.py**: executor_state in heartbeat, _check_executor_resume()
+- **tests/test_plan_executor.py**: 19 tests passing
+- Commit: 42ee3d5
+
+### Fase 3: Plan Decomposition ✅
+- **agents/plan_orchestrator.py** (310 lines): PlanOrchestrator class
+  - validate_manifest: anti-hallucination guard (VerifySpec mandatory)
+  - execute_plan: order + depends_on execution, escalation on failure
+  - orchestrator_state in heartbeat (agent_loop.py)
+- **agents/plan_schema.py**: SubPlan + PlanManifest dataclasses (to_dict/from_dict)
+- **mc_plan_decompose tool**: registered in hermes-agent tools/minecraft_tools.py
+- **tests/test_plan_orchestrator.py**: 10 tests passing
+- Commit: e04ad69 (DaemonCraft) + hermes-agent feat/daemoncraft
+
+### Code audit: Phase 1 verification ✅
+- mutex_released → runnerEventBuffer: server.js:719-722
+- runner_activity in heartbeat: agent_loop.py:366-387
+- mc_interoception tool: minecraft_tools.py:1703-1707
+- GET /interoception endpoint: server.js:3878-3942
+
+### Epic t_a9399767 — COMPLETED
+- Fase 1 (visibility): done (pre-session)
+- Fase 2 (executor): done (42ee3d5)
+- Fase 3 (orchestrator): done (e04ad69 + hermes-agent)
+- Total: 3/3 child tasks; 29 tests passing
+- Pending: end-to-end validation with live bot
+
+### Commits on feat/motion-refactor
+- e04ad69 feat(orchestrator): PlanOrchestrator + PlanManifest (Fase 3)
+- 185941b docs: update MEMORY.md with Fase 2 + Fase 3 delegation
+- 42ee3d5 feat(executor): QuantifiedIntentExecutor (Fase 2)
+- 6bc928a docs: MEMORY.md pathfinder fixes + motion cleanup
+
+---
+
+## Session State — 2026-05-29 (Pathfinder Fixes Final + MotionController Cleanup)
+
+### What we solved today
+**Pathfinder-level fixes (mineflayer-pathfinder, persisted via patch-package):**
+- `getMoveDiagonal` bounding-box guard: rejects diagonals where either cardinal block is solid
+- `canSprintJump` disabled (`false && ...`) — sprint+jump completely removed
+- Centering between nodes in `monitorMovement`: after arriving at a node, walks to block center (0.08 tolerance) before proceeding
+- Clearance guard: computes `nearBlock` flag (solid block <0.65 ahead at feet/head), gates `canStraightLine(path, true)` with `!nearBlock`
+- `getReached` kept at original `< 1` (reverted from `< 0.25` experiment)
+- `allowSprinting = true` — sprint only on clear flat straight lines, walk+jump for everything else
+
+**MotionController (our code):**
+- `_walkToBlockCenter()`: runs at start of every `goto()`, `gotoNear()`, `follow()` — centers bot on block before pathfinding. Timeout 500ms, bails early if stalled.
+- Fast-stuck detection: 200ms interval, 0.5m threshold, 200ms trigger. Fires in ~200-400ms.
+- Stuck restart: sets session to REPLANNING, calls `goto()`/`follow()` again → triggers `_walkToBlockCenter()` → new path starts from centered position. Max 3 attempts.
+- Recovery FSM completely stripped (-339 lines): `_doStepRecoveryFSM`, `_doLateralRecoveryFSM`, `_doMineRecoveryFSM`, `_pausePathfinder`, `_resumeGoal`, `_findNearestBodyBlock`, `_withControls`, `RECOVERY_STAGE` enum all removed. Placeholder comment left in `_handleStuck`.
+- `_recoveryEnabled = false` kept as flag with documentation comment.
+- `_classifyBlocked` and `_clearControls` preserved (used elsewhere).
+
+**Key learning:** The FSM recovery (backstep + rotate + jump) was causing infinite loops because it measured success as `dy > 0.3 || moved > 1.0` — the bot would move sideways, "succeed", resume, get stuck again. The simpler approach (centering + restart) works better.
+
+**Forum consultation (ia-bridge):** Claude, Codex, Gemini, Grok all identified `getReached` and `canSprintJump` as root causes. Consensus: disable sprint+jump, tighten `getReached`, don't touch prismarine-physics. Final solution follows consensus.
+
+**BodyMutex / Reflex Layer Phase 1 status:** Fully implemented on disk — `mutex.js`, `action-registry.js`, `runner/thread.py`, endpoints in server.js, RunnerThread in agent_loop.py. `mutex_released` → runnerEventBuffer wired. `runner_activity` injected in heartbeat. `mc_interoception` tool available. Epic t_18006055 in triage pending end-to-end validation.
+
+### Next: L2→L3→L4 Cross-Layer Coordination (t_a9399767)
+Fase 1 already done. Next is Fase 2 (simple executor for quantified intents) and Fase 3 (plan decomposition). Delegate to Grok via ia-bridge /build.
+
+### Kanban cleanup this session
+- Closed: t_b18779b5 (MotionController), t_53ff09e1 (pathfinding stuck-loop), t_3dee4fae (BodyMutex impl)
+- t_18006055 (Reactive Runner Phase 1 epic) — code done, needs e2e validation
+
+### Commits on feat/motion-refactor
+- Bounding box guard + patch-package
+- canSprintJump disabled
+- Faster stuck detection timings
+- Recovery FSM stripped
+- Stuck restart through goto/follow with centering
+
+---
+
+## Session State — 2026-05-29 (Pathfinder Sprint + Step-Up Fix)
+
+### Problem
+With `allowSprinting=true`, the bot got stuck on 1-block step-ups (`direction=step`). Walking worked; sprinting failed. The pathfinder planned sprint-jump step-ups, but execution collided with the block face because sprint speed carried the bot into collision before vertical lift cleared the ledge.
+
+### Root Cause (forum consensus: Claude, Codex, Gemini, Grok)
+1. **Phantom node advancement:** `getReached` used `Math.abs(delta.y) < 1`, which is true mid-jump (e.g. delta.y = 0.58 on tick 1). The pathfinder advanced `path[0]` while the bot was still in the air.
+2. **Sprint-jump timing:** `canSprintJump` returns true geometrically, but at sprint speed the bot crosses the optimal launch window (~0.7–1.2 b from edge) in 2 ticks. Collision zeros horizontal velocity during rise, so the bot crawls forward and lands short.
+
+### Final Fix (committed)
+**Strategy:** Disable `canSprintJump` entirely. Sprint only on flat straight lines.
+
+**File:** `agents/bot/node_modules/mineflayer-pathfinder/index.js`
+- `monitorMovement` sprint-jump branch: disabled with `false && ...`
+- Any jump falls through to `canWalkJump` (walk+jump, no sprint)
+
+**File:** `agents/bot/node_modules/mineflayer-pathfinder/lib/physics.js`
+- `getReached`: kept original value `< 1` (reverted from `< 0.25`)
+
+**File:** `agents/bot/server.js`
+- `allowSprinting = true` — sprint on flat straight lines, walk on jumps
+
+**What didn't work:**
+- `getReached < 0.25` alone → still stuck on steps
+- `getReached < 0.25` + sprint guard `(path[0].y - p.y) <= 0.5` → worked for forward trip but failed on return; sprint guard only prevents sprint on step-ups, not barriers/jumps at same Y level
+- Disabling `canSprintJump` alone was insufficient with original getReached when bot started near obstacles
+
+**What works:**
+- Kill `canSprintJump` entirely + `getReached` at original `< 1` + `allowSprinting=true`
+- Full round trip (2→1→2→3) passes, zero stuck events
+- Bot sprints on flats, walks on all jumps
+
+---
+
+## Session State — 2026-05-28 (Pathfinder Bounding Box Fix)
+
+### Problem
+The bot repeatedly got stuck against 1×1 columns and fences because `mineflayer-pathfinder`'s A* treated the bot as a point when validating diagonal moves. It allowed diagonal paths as long as **one** of the two cardinal adjacent blocks was clear, ignoring that the bot's 0.6×0.6 bounding box clips the corner of the solid block during the diagonal traversal.
+
+### Fix (committed on `feat/motion-refactor`)
+**File:** `agents/bot/node_modules/mineflayer-pathfinder/lib/movements.js` (persisted via `patch-package`)
+- In `getMoveDiagonal`, added a bounding-box guard after computing `blockC1` and `blockC2`:
+  ```js
+  if (blockC1.physical || blockC2.physical) return
+  ```
+- This rejects any diagonal move where either cardinal neighbor is a solid block (`physical === true`), forcing the pathfinder to route around corners via cardinal steps only.
+
+**Supporting changes:**
+- Added `patch-package` + `postinstall` script in `agents/bot/package.json` so the patch survives `npm install`.
+- Added `_recoveryEnabled = false` flag in `MotionController` to disable the recovery FSM during pathfinder debugging (recovery code preserved, not deleted).
+- Extended `path_update` logging in `server.js` to emit full path node sequences for diagnostics.
+
+### Test Results
+- Round-trip navigation between 3 targets with 1-block columns and 1-block gaps works reliably.
+- Path lengths increased (more nodes) but zero stuck states observed.
+- Recovery FSM remains disabled until we decide the pathfinder is robust enough to re-enable it.
+
+### Next Question
+Does this fix also resolve the `allowSprinting = false` requirement? With correct corner avoidance, the bot may no longer bump into block edges when sprinting, so we should test re-enabling `allowSprinting`.
+
+---
+
+## Session State — 2026-05-25 (MotionController Refactor)
+
+### Branch: feat/motion-refactor (base: b09a1e7 on feat/reactive-runner-phase1)
+
+### Architecture after refactor
+
+**MotionController** — single owner of all pathfinding/movement state:
+- MotionSession replaces `_active`/`_recovering`/`_targetGoal` booleans
+- SESSION_STATE enum: idle → navigating → stuck_detected → recovery_atomic → replanning → complete/cancelled/failed
+- Goal descriptors preserve block/near/follow types; GoalNear no longer degrades to GoalBlock
+- goto()/gotoNear() use manual setGoal + `goal_reached` listener (not pathfinder.goto which rejected on goal change)
+- `_pendingGotoCleanup` hook resolves promises immediately on external cancel (no 15s hang)
+- Fast-stuck detection uses session state (`s.state`) instead of booleans
+- Follow sessions skip recovery (cannot resume GoalFollow without live entity ref)
+
+**Recovery FSM** — deterministic, atomic maneuvers per PLAN-motion-refactor.md:
+- Step recovery: `_doStepRecoveryFSM` — pause → sneak back 260ms → deliberate Y rotation (PI/3) → jump forward 600ms → measure → replan original goal
+- Lateral recovery: `_doLateralRecoveryFSM` — pause → compute obstacle world normal → rotate away (±0.5 rad) → measure in new frame → strafe away → verify → replan or fallback to step
+- Mine recovery: `_doMineRecoveryFSM` — pause → mine block at face → fallback to step
+- `_classifyBlocked`: Tier 0 step check (feet solid + head air) BEFORE body-level Tier 1
+- Generation guards (`_isSessionValid`) after EVERY await sleep/look in all FSMs
+- `stop()` yields 100ms when `_activeRecovery` is true
+
+**BodyMutex** → routes through MotionController:
+- `_cancelCurrent()` calls `motion.requestMutexCancel()` instead of raw `pathfinder.stop()`
+- `emergencyStop()` calls `motion.requestEmergencyStop()`
+- Cancel defers during RECOVERY_ATOMIC; emergency stop bypasses
+- `cancelRequested` consumed in `_handleStuck` finally
+
+**Combat system:**
+- `attack()` auto-equips best weapon via `equipBestWeapon()` from combat-data.js
+- `flee()` uses micro-steps: backstep (<3m) | strafe (3-5m) | clear (>5m) — replaces gotoNear(8 blocks)
+- `_has_weapon()` in runner checks inventory (not just held item)
+- Fallback: when target not in hostile list → nearest non-player entity (defense against unknown attackers)
+- `fight()` auto-equips best weapon before sustained combat loop
+
+**`agents/bot/lib/combat-data.js`** — SINGLE SOURCE OF TRUTH:
+- `HOSTILE_NAMES`: 37 hostile entities (includes vindicator, evoker, pillager, etc.)
+- `WEAPONS`: swords + axes in damage order + trident/mace
+- `BANNED_FOOD`: rotten_flesh, pufferfish, chorus_fruit, poisonous_potato, spider_eye
+- `equipBestWeapon(bot)`, `isHostileName(name)`, `hasWeaponInInventory(bot)` helpers
+- All server.js code imports from here; zero ad-hoc lists remain
+
+**Auto-eat:**
+- `minHunger: 18` (eat when below regen threshold to keep saturation high for health recovery)
+- `minHealth: 19` (prioritize high-saturation food when any health missing)
+- `returnToLastItem: true` (re-equip weapon after eating)
+- Banned foods from `BANNED_FOOD`
+
+### Files
+
+| File | Changes |
+|------|---------|
+| `agents/bot/lib/motion-controller.js` | Major: MotionSession, Recovery FSM, BodyMutex routing, N1 cleanup hook |
+| `agents/bot/lib/combat-data.js` | NEW: centralized hostile/weapon/armor/food lists |
+| `agents/bot/lib/mutex.js` | Light: routes through MotionController |
+| `agents/bot/server.js` | attack auto-equip, micro-step flee, fallback defense, auto-eat tuning, combat-data imports |
+| `agents/runner/thread.py` | _has_weapon checks inventory, flee_step counter, _food_cache |
+| `agents/bot/tests/test-motion-controller.js` | 23 tests covering all phases + B1-B3 + follow skip + stale guards + cancel consume |
+| `PLAN-motion-refactor.md` | Implementation plan document |
+
+### Commits on feat/motion-refactor (from b09a1e7)
+```
+1ca0e81 fix: attack/flee fallback to nearest non-player entity
+10b1687 fix: N1 — goto promise resolves immediately on external cancel
+c9ed9af refactor: centralize hostile/weapon/armor/food lists in combat-data.js
+ec11df0 feat: micro-step reactive flee — backstep/stafe/clear per tick
+9da40eb fix: auto-eat minHunger=18 minHealth=19
+91f3621 fix: auto-eat base config
+c446a41 fix: auto-equip best weapon in attack(), check inventory not holding
+2951e70 fix: B1+B2+B3 — atomic recovery, manual goto with listener, stale guards, cancel consumed
+928f2d3 docs: motion-controller refactor implementation plan
+634d3fe Phase 3: BodyMutex routes through MotionController
+bcd9388 Phase 2: Recovery FSM — deterministic step/lateral/mine recovery
+13050fb Phase 1: MotionSession + goal descriptor — single session owner
+139cf14 Phase 0: scaffolding — dispose, control helpers, try/finally, tests
+```
+
+### PENDING
+- Live verification: step/lateral stuck recovery with real terrain
+- Claude re-review after N1 fix (found NO-GO then, needs re-check)
+- Full ACTION_REGISTRY integration (currently light: only tag==='atomic' check)
+- Robot tests: test-flee-microstep.js untracked (Grok created, needs review + commit)
+
+## Architecture — Session & Controller Model (2026-05-25)
+
+### Controller Lease (bot server)
+- Bot server hosts `POST/GET /controller/lease` with `{owner, ttl}` (TTL-based)
+- `owner: "human:cli"|"human:telegram"|"autonomous"`
+- Agent loop claims `"autonomous"` when no human lease active (every 30s)
+- Gateway reads lease: if `"human:*"` active → skip agent turns (chat + heartbeats)
+
+### Session Separation (DO NOT CROSS)
+- **CLI session**: direct AIAgent connection, bypasses gateway entirely
+- **Gateway daemoncraft session**: separate, for autonomous operation
+- **They do NOT inject into each other**. Gateway CANNOT forward to CLI.
+- Bridge between them: **event queue** + **context stream** files
+
+### Event Queue Bridge (`compaii-events.jsonl`)
+- Gateway writes skipped chat messages here when CLI controls the bot
+- Agent loop reads events each tick, includes them in context stream
+- CLI reads stream to see what happened in Minecraft chat
+
+### Context Stream (`compaii-stream.json`)
+- Agent loop writes enriched state every idle heartbeat tick
+- CLI reads for bot state (health, position, nearby, chat, actions)
+- Atomic write (tmp → rename)
+
+### /combat Endpoint (enriched)
+- Hostile positions (not just distance), actionHistory with timestamps, runner mutex state
+- Single-call agent feedback loop
+
+### Key Rules
+- Gateway NEVER injects into CLI session
+- CLI reads bot state via `/combat`, `/status`, or stream file
+- Controller Lease is the single arbiter of who spawns agent turns
+- `runner/thread.py` get_status() tracks reflex history (not used for session arbitration)
+
+
+## CRITICAL: Docker Mount Structure (2026-05-25)
+
+The Docker container `daemoncraft-minecraft` mounts:
+- `~/Projects/DaemonCraft/server/data/` → `/data/` (rw) — THIS is where server.properties, world/, purpur.yml etc actually live
+- `~/Projects/DaemonCraft/server/server.properties` is NOT the live file — it's a repo copy
+- To change server config: edit `server/data/server.properties`
+- To change gamerules: edit `server/data/server.properties` AND set at runtime via bot command
+- To check runtime: `docker exec daemoncraft-minecraft cat /data/server.properties`
+
+Bot config lives at: `agents/bot/config-compaii.json` (separate from Minecraft server config)
+
+## Session State — 2026-05-25 (night session, ~4h)
+
+### MotionController Recovery System (IN PROGRESS)
+- **Fast stuck detection**: 200ms interval, triggers recovery if no movement >0.3m in 200ms
+- **Direction classification**: 5 directions (forward, left, right, forward-left, forward-right) × 4 heights (0.4, 0.9, 1.4, 1.9)
+- **path_reset simplified**: only logs, no longer triggers recovery (fast stuck is sole recovery trigger)
+- **Recovery types**:
+  - Forward block → mine recovery (dig block ahead)
+  - Lateral/forward-diagonal → lateral recovery (crouch backstep + turn + crouch strafe away from obstacle)
+  - Step (block at y+1) → step recovery (crouch backstep + jump forward)
+  - Unknown → step recovery (fallback)
+- **Race condition fixed**: goto/gotoNear don't reset _active during recovery
+
+### Runner Combat System (IN PROGRESS)
+- Entity detection: 3m range + line-of-sight check (midpoint block must be air)
+- Anti-flee-chain: after recent flee + hostile >6m → attack; 1 failed flee → attack
+- Weapon cache: 3s TTL to avoid /status timeout during combat
+- TP cleanup: clears runnerEventBuffer + bodyMutex.emergencyStop on teleport
+
+### Controller Mode
+- Lab mode HARDCODED in server.js (config loading from unifiedConfig not working yet)
+- Gateway skips turns when mode=lab (checks /controller/mode endpoint)
+- Chat messages written to event queue (compaii-events.jsonl) as bridge to CLI
+- Mode changes via: POST /controller/mode {"mode":"lab"|"autonomous"}
+
+### PENDING / KNOWN ISSUES
+- **keep_inventory gamerule**: runtime verified/set with `docker exec daemoncraft-minecraft rcon-cli "gamerule keep_inventory true"`. Old `keepInventory=true` in `server/data/server.properties` is camelCase and not sufficient evidence; use snake_case command as source of truth.
+- **controllerMode persistence**: not loading from config-compaii.json (unifiedConfig ordering issue). Hardcoded for now.
+- **Flee direction**: needs iterative goto like attack (re-evaluate each tick instead of single gotoNear)
+- **Lateral recovery effectiveness**: being tested with spiders/drowned
+- **inventory drops on death**: suspected keepInventory not applied at runtime
+
+### Key Files Modified
+- agents/bot/lib/motion-controller.js: full recovery system rewrite
+- agents/bot/server.js: controllerMode hardcoded, TP cleanup, entity detection range, auto-equip removed
+- agents/runner/thread.py: flee threshold, anti-flee-chain, reflex tracking
+- agents/agent_loop.py: _build_body_session, wake_body rename, controller mode
+- gateway/platforms/daemoncraft.py (hermes-agent): controller mode check, event queue bridge
+
+### Docker Mount Structure (CRITICAL — DO NOT FORGET)
+- Container mounts: ~/Projects/DaemonCraft/server/data/ → /data/ (rw)
+- server.properties lives at: server/data/server.properties (NOT server/server.properties)
+- Container restart: docker restart daemoncraft-minecraft
+- RCON: docker exec daemoncraft-minecraft rcon-cli "<command>"
+- Current Purpur gamerule names are snake_case: use `gamerule keep_inventory true`, NOT old camelCase `keepInventory`. Persist startup runtime rules in `server/data/purpur.yml` `settings.startup-commands`; current persisted commands: `gamerule keep_inventory true` and `difficulty easy`.
+
 ## Current Snapshot — 2026-05-16 (lab/default gateway/Gemma-Andy)
 
 ### Decision Architecture — What to use when (from benchmark session)
@@ -1414,3 +1890,34 @@ MC_USERNAME=CompAII
 - The corresponding lab/local-agent template lives at `agents/SOUL-lab.md` and is referenced by `agents/casts/lab.yaml`.
 - Universal bot behavior improvements belong in `agents/SOUL-base.md`; lab/local-only rules belong in `agents/SOUL-lab.md`; CompAII-only identity belongs in `~/.hermes/SOUL_daemoncraft.md`.
 - Runtime-only SOUL edits are regressions. Keep runtime/module/template parity when improving embodied behavior.
+## SESSION RESTART — 2026-05-26 ~03:40 AM
+
+Debugging runner combat: bot attacks slimes but appears to flee from zombies.
+
+**State:**
+- Branch: feat/motion-refactor (DaemonCraft), feat/daemoncraft (hermes-agent)
+- Allay disguise removed — can see actual animations now
+- agent_loop.py has `[runner-debug]` prints showing runner decisions
+- Runner chooses ATTACK for zombies (must_flee=False, threshold=0.9 from ~/.config/daemoncraft/runner.yaml)
+- Counter-attack post-flee removed from _handle_critical and _handle_high
+- Nuclear TP stop in server.js move handler (pathfinder.setGoal + clearControlStates)
+- Timestamps added to bot req/res/body logs
+- mc_interoception tool live, runner_state.json writes on every reflex
+- /interoception endpoint with summary + detail modes
+
+**What Nico needs to say to resume:**
+"Volvamos a debuggear el runner — ataca slimes pero no zombies. Está sin disfraz. Revisá los logs de runner-debug."
+
+**Modified files (uncommitted changes):**
+- agents/runner/thread.py (debug prints, counter-attack removal)
+- agents/bot/server.js (timestamps, nuclear TP stop)
+
+**Follow-up finding after GPT-5.5 switch (2026-05-26 ~03:48):**
+- Concrete root cause found in `attack()` target selection, not `_select_action()`:
+  - `target="zombie"` used first substring match, unsorted, so it could attack a far `zombie_villager` instead of the nearest exact zombie.
+  - generic `target="hostile"` fallback included non-player items; bot attacked `item` and got kicked with `invalid_entity_attacked`.
+- Patched `agents/bot/server.js` to filter attackable living entities only, prefer exact nearest match, then partial nearest, and exclude `item`/`experience_orb`/players.
+- Restarted `daemoncraft-cast`, set controller mode back to lab, controlled-spawn verified:
+  - slime: runner-debug → ATTACK slime; bot log → `Attacked slime (2–3m away)`.
+  - zombie: runner-debug → ATTACK zombie; bot log → `Attacked zombie (2–2.9m away)`.
+  - no new `invalid_entity_attacked` kick during verification.
